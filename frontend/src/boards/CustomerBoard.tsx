@@ -3,7 +3,7 @@ import { getTransactions } from '../api/client'
 import type { Stats, TransactionRecord } from '../api/types'
 import { CustomerCard } from '../components/CustomerCard'
 import { usePolling } from '../hooks/usePolling'
-import { FEED_MS } from './board'
+import { getFeedMs } from './board'
 
 const HISTORY_ROWS = 20
 
@@ -33,7 +33,7 @@ async function cardRows(cardId: string): Promise<TransactionRecord[]> {
 /** Mounted with key={cardId} so changing card restarts the poll at once
  *  instead of waiting for the next tick. */
 function CardHistory({ cardId }: { cardId: string }) {
-  const history = usePolling(useCallback(() => cardRows(cardId), [cardId]), FEED_MS)
+  const history = usePolling(useCallback(() => cardRows(cardId), [cardId]), getFeedMs())
   return <CustomerCard cardId={cardId} rows={history.data ?? []} />
 }
 

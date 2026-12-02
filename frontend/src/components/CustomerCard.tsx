@@ -43,6 +43,17 @@ export function CustomerCard({ cardId, rows }: Props) {
   return (
     <article className="phone" aria-label={`Card ${cardId}`}>
       <h2 className="phone__title num">{cardId}</h2>
+      <div className="phone__card-visual" aria-hidden="true">
+        <div className="phone__card-top">
+          <span className="phone__card-brand">PRISM SHIELD</span>
+          <span className="phone__card-chip">EMV</span>
+        </div>
+        <div className="phone__card-num">•••• •••• •••• {cardId.replace(/[^0-9]/g, '').slice(-4) || '••••'}</div>
+        <div className="phone__card-bottom">
+          <span className="phone__card-holder">CARDHOLDER</span>
+          <span className="phone__card-status">● LIVE ACTIVE</span>
+        </div>
+      </div>
       {rows.length === 0 ? (
         <p className="placeholder">No payments yet on this card.</p>
       ) : (

@@ -13,8 +13,8 @@ describe('BoardTabs', () => {
   it('reports the board that was chosen', async () => {
     const onSelect = vi.fn()
     render(<BoardTabs active="overall" onSelect={onSelect} />)
-    await userEvent.click(screen.getByRole('tab', { name: 'Customer' }))
-    expect(onSelect).toHaveBeenCalledWith('customer')
+    await userEvent.click(screen.getByRole('tab', { name: 'Analyst' }))
+    expect(onSelect).toHaveBeenCalledWith('analyst')
   })
 
   it('is keyboard operable', async () => {

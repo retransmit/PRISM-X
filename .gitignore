@@ -21,6 +21,9 @@ reports/metrics/**/latency_http.db-journal
 
 # Audit log database
 *.db
+*.db-shm
+*.db-wal
+*.db-journal
 *.sqlite
 *.sqlite3
 

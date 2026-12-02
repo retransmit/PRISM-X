@@ -48,7 +48,11 @@ export function AlertDetail({ transaction }: Props) {
               <td>{score.model_name}</td>
               <td>{score.risk_score.toFixed(3)}</td>
               <td>{score.threshold.toFixed(3)}</td>
-              <td>{score.flagged ? 'Flagged' : 'Cleared'}</td>
+              <td>
+                <span className="verdict-tag" data-flagged={score.flagged}>
+                  {score.flagged ? 'Flagged' : 'Cleared'}
+                </span>
+              </td>
             </tr>
           ))}
         </tbody>

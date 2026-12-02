@@ -165,6 +165,7 @@ The service exposes ten endpoints under `/api/v1`:
 | GET | `/metrics` | thresholds, benchmark table, PR curves, which track |
 | GET | `/transactions` | audit-log rows, newest first; `flagged=` and `card_id=` filters |
 | POST | `/decisions` | an analyst verdict or a cardholder response, with a bearer credential; append-only |
+| POST | `/demo/session` | a demo persona's verdict credentials, only when `api.demo_login` is on |
 | GET | `/stats` | counters from the audit log: throughput, p99 latency, decisions, cards |
 | POST | `/labels` | a label as the bank learns it (chargeback, investigator verdict, clean maturity), with the label feed's credential; Indian track |
 | GET | `/live` | the serving bundle and its champion, labels received by source, the last retrains; Indian track |
@@ -226,10 +227,12 @@ cd generator && python -m pytest -q         # the generator's own suite, about f
 ## Dashboard
 
 The React dashboard in `frontend/` polls the service and posts verdicts, each
-with the role's credential. Three boards, one per reader of a scored
-transaction: Overall (feed, live log, measured comparison), Analyst (alert
-queue, evidence, two actions) and Customer (a held payment, one sentence,
-"this was me" or "not me").
+with the role's credential. It opens on a home page that describes Prism and
+quotes the service's own figures (track, models, p99, payments scored, each
+model's test PR-AUC), and a login page with three demo personas. Three boards,
+one per reader of a scored transaction: Overall (feed, live log, measured
+comparison), Analyst (alert queue, evidence, two actions) and Customer (a held
+payment, one sentence, "this was me" or "not me").
 
 ```bash
 cd frontend
@@ -247,6 +250,15 @@ person sets their own role's token once. A token can also be built into the
 bundle as `VITE_ANALYST_TOKEN` or `VITE_CUSTOMER_TOKEN`, but a bundle is
 readable by anyone who can open the page, so that is for a build only its
 owner can reach, never for one shared with others.
+
+The login page is a demo login, not an account system: it checks no email or
+password. Picking a persona (analyst, cardholder, or an admin who acts as both)
+asks `POST /api/v1/demo/session` for that persona's tokens and stores them in
+the browser; signing out removes them. The service answers only when
+`api.demo_login: true`, because it hands the tokens to anyone who can reach it,
+so turn it on for a demo on a machine only the presenter can reach and never on
+a deployment real people use. With it off, a persona still signs in and reads
+the boards, and its verdicts need the role's token set as above.
 
 A full demo needs three terminals, in this order:
 

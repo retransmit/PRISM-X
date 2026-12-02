@@ -136,6 +136,11 @@ api:
     analyst: ""
     customer: ""
     label_feed: ""
+  # The dashboard's demo login: when true, POST /api/v1/demo/session hands the analyst
+  # and customer credentials above to anyone who can reach the service, so a demo signs
+  # in with one click. For a demo on a machine only its presenter can reach; never on a
+  # deployment real people use.
+  demo_login: false
   cors_origins:
     - http://localhost:5173
     - http://127.0.0.1:5173

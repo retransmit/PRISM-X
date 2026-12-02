@@ -1,7 +1,7 @@
 import { render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { Explanation } from '../api/types'
-import { PrismSplit } from './PrismSplit'
+import { PrismSplit, spreadLabels } from './PrismSplit'
 
 const explanation = (): Explanation => ({
   model_name: 'xgboost',
@@ -104,8 +104,18 @@ describe('PrismSplit', () => {
     }
     render(<PrismSplit explanation={named} riskScore={0.91} />)
     expect(screen.getByText(/entry mode 012/)).toBeInTheDocument()
-    const long = screen.getByText(/distance between the IP/)
-    expect((long.textContent ?? '').replace(/[+-]\d.*$/, '').trim().length).toBeLessThanOrEqual(30)
+    const long = screen.getByText(/distance between the/)
+    expect((long.textContent ?? '').replace(/[+-]\d.*$/, '').trim().length).toBeLessThanOrEqual(25)
+  })
+
+  it('keeps labels of thin neighbouring bands apart and inside the frame', () => {
+    const ys = spreadLabels([100, 101, 102, 250, 251], 10, 260)
+    const sorted = [...ys].sort((a, b) => a - b)
+    sorted.slice(1).forEach((y, i) => expect(y - sorted[i]).toBeGreaterThanOrEqual(15))
+    expect(Math.min(...ys)).toBeGreaterThanOrEqual(10)
+    expect(Math.max(...ys)).toBeLessThanOrEqual(260)
+    // A label with room stays at its band.
+    expect(spreadLabels([50, 200], 10, 260)).toEqual([50, 200])
   })
 
   it('keeps every band inside the viewBox, even with one large contribution', () => {

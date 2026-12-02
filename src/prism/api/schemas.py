@@ -114,6 +114,13 @@ DecisionActor = Literal["analyst", "customer"]
 DecisionVerdict = Literal["fraud", "legitimate"]
 
 
+class DemoSessionIn(BaseModel):
+    """The demo persona the dashboard signs in as: an analyst, a cardholder, or an admin
+    who acts as both."""
+
+    role: Literal["analyst", "customer", "admin"]
+
+
 class DecisionIn(BaseModel):
     """An analyst's verdict or a cardholder's response to a scored transaction.
     The actor is the credential the request carries, so the body does not name it."""

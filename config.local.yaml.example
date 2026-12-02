@@ -13,3 +13,6 @@ api:
     analyst: replace-with-a-long-random-string
     customer: replace-with-another-long-random-string
     label_feed: replace-with-a-third-long-random-string
+  # A demo on a machine only you can reach: the login page's demo personas fetch the
+  # analyst and customer tokens above. Leave it off anywhere real people sign in.
+  # demo_login: true

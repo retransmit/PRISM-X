@@ -7,7 +7,7 @@ import { LiveLoopPanel } from '../components/LiveLoopPanel'
 import { ModelComparison } from '../components/ModelComparison'
 import { TransactionFeed } from '../components/TransactionFeed'
 import { usePolling } from '../hooks/usePolling'
-import { FEED_MS, FEED_ROWS, LOG_ROWS } from './board'
+import { getFeedMs, FEED_ROWS, LOG_ROWS } from './board'
 
 interface Props {
   metrics: Metrics | null
@@ -18,14 +18,19 @@ interface Props {
  *  with a live loop, how the models are learning from the stream. */
 export function OverallBoard({ metrics, metricsError }: Props) {
   const [selected, setSelected] = useState<TransactionRecord | null>(null)
-  const feed = usePolling(useCallback(() => getTransactions(LOG_ROWS), []), FEED_MS)
+  const feed = usePolling(useCallback(() => getTransactions(LOG_ROWS), []), getFeedMs())
   const rows = feed.data ?? []
 
   return (
     <main className="layout" id="board-overall" role="tabpanel" aria-labelledby="tab-overall">
       <div className="stack">
         <section className="region">
-          <div className="region__head"><h2 className="eyebrow">Live feed</h2></div>
+          <div className="region__head region__head--split">
+            <h2 className="eyebrow">Live feed</h2>
+            <span className="eyebrow" style={{ fontSize: '0.7rem', color: 'var(--text-dim)', letterSpacing: '0.08em' }}>
+              REAL-TIME STREAM
+            </span>
+          </div>
           <TransactionFeed
             rows={rows.slice(0, FEED_ROWS)}
             selectedId={selected?.transaction_id ?? null}
@@ -33,7 +38,12 @@ export function OverallBoard({ metrics, metricsError }: Props) {
           />
         </section>
         <section className="region">
-          <div className="region__head"><h2 className="eyebrow">Live log</h2></div>
+          <div className="region__head region__head--split">
+            <h2 className="eyebrow">Live log</h2>
+            <span className="eyebrow" style={{ fontSize: '0.7rem', color: 'var(--text-dim)', letterSpacing: '0.08em' }}>
+              AUDIT LOG • HOVER TO PAUSE
+            </span>
+          </div>
           <LiveLog rows={rows} />
         </section>
       </div>

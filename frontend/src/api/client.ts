@@ -104,6 +104,10 @@ export const getStats = () => get<Stats>('/api/v1/stats')
 export const postDecision = (body: DecisionIn, token: string) =>
   post<Decision>('/api/v1/decisions', body, { Authorization: `Bearer ${token}` })
 
+/** A demo persona's verdict credentials; a 404 says this service has no demo login. */
+export const postDemoSession = (role: 'analyst' | 'admin' | 'customer') =>
+  post<{ role: string; credentials: Record<string, string> }>('/api/v1/demo/session', { role })
+
 export const getMetrics = () => get<Metrics>('/api/v1/metrics')
 
 export const getHealth = () => get<Health>('/api/v1/health')

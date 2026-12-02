@@ -4,16 +4,16 @@ import { AlertDetail } from '../components/AlertDetail'
 import { AlertQueue } from '../components/AlertQueue'
 import { DecisionBar } from '../components/DecisionBar'
 import { usePolling } from '../hooks/usePolling'
-import { FEED_MS } from './board'
+import { getFeedMs } from './board'
 
 interface Props {
-  onViewCard: (cardId: string) => void
+  onViewCard?: (cardId: string) => void
 }
 
 /** The fraud desk: a queue of alerts, the evidence for one, and two actions. */
 export function AnalystBoard({ onViewCard }: Props) {
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const queue = usePolling(useCallback(() => getTransactions(100, { flagged: true }), []), FEED_MS)
+  const queue = usePolling(useCallback(() => getTransactions(100, { flagged: true }), []), getFeedMs())
   const rows = queue.data ?? []
   const selected = rows.find((row) => row.transaction_id === selectedId) ?? null
   const cardId = selected?.card_id ?? null
@@ -40,7 +40,7 @@ export function AnalystBoard({ onViewCard }: Props) {
           <>
             <div className="region__head region__head--split">
               <span className="drawer__id">{selected.transaction_id}</span>
-              {cardId && (
+              {cardId && onViewCard && (
                 <button type="button" className="drawer__close" onClick={() => onViewCard(cardId)}>
                   View as cardholder
                 </button>

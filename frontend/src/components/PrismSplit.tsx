@@ -22,7 +22,27 @@ const APEX_X = 150
 // Wide enough for a display name plus a categorical value; longer labels are
 // clipped by bandLabel rather than overflowing the SVG.
 const LABEL_GUTTER = 220
-const LABEL_CHARS = 26
+const LABEL_CHARS = 22
+// The least vertical room one label needs; thin neighbouring bands would
+// otherwise print their labels on top of each other.
+const LABEL_GAP = 15
+
+/** Label positions as close to each wanted y as the minimum gap allows, inside
+ *  [top, bottom]: a downward pass separates them, an upward pass pulls the
+ *  stack back in if it ran past the bottom. Returned in the input's order. */
+export const spreadLabels = (wanted: number[], top: number, bottom: number, gap = LABEL_GAP): number[] => {
+  const order = wanted.map((y, i) => ({ y, i })).sort((a, b) => a.y - b.y)
+  const placed = order.map((o) => o.y)
+  for (let k = 0; k < placed.length; k++) {
+    placed[k] = Math.max(placed[k], k === 0 ? top : placed[k - 1] + gap)
+  }
+  for (let k = placed.length - 1; k >= 0; k--) {
+    placed[k] = Math.min(placed[k], k === placed.length - 1 ? bottom : placed[k + 1] - gap)
+  }
+  const out = new Array<number>(wanted.length)
+  order.forEach((o, k) => { out[o.i] = placed[k] })
+  return out
+}
 
 const bandLabel = (feature: FeatureAttribution): string => {
   const text = (feature.label ?? feature.feature) + (feature.display ? ` ${feature.display}` : '')
@@ -86,6 +106,16 @@ export function PrismSplit({ explanation, riskScore, width = 560, height = 300 }
   const latentCount = features.filter((f) => !f.interpretable).length
   const latentBand = bands.find((b) => !b.feature.interpretable)
 
+  // One label per named band, plus one for the latent group, spread apart.
+  const labelled = bands.filter((b) => b.feature.interpretable)
+  const centres = [
+    ...labelled.map((b) => (b.y0 + b.y1) / 2),
+    ...(latentCount > 0 && latentBand ? [(latentBand.y0 + latentBand.y1) / 2] : []),
+  ]
+  const labelY = spreadLabels(centres, 10, height - 6)
+  const labelAt = (index: number) => ({ centre: centres[index], y: labelY[index] })
+  const LABEL_X = rightEdge + 18
+
   return (
     <svg
       className="prism"
@@ -108,20 +138,44 @@ export function PrismSplit({ explanation, riskScore, width = 560, height = 300 }
       </defs>
 
       {/* Incoming beam: the calibrated risk score before decomposition. */}
-      <rect x="16" y={midline - 14} width="86" height="28" fill="var(--rule)" />
-      <text x="20" y={midline + 5} className="prism__beam-label">
+      <rect
+        x="16"
+        y={midline - 14}
+        width="86"
+        height="28"
+        rx="6"
+        ry="6"
+        fill="rgba(56, 189, 248, 0.12)"
+        stroke="rgba(56, 189, 248, 0.4)"
+        strokeWidth="1"
+      />
+      <text x="24" y={midline + 5} className="prism__beam-label">
         {riskScore.toFixed(3)}
       </text>
 
-      {/* The prism itself. */}
-      <polygon
-        points={`${APEX_X - 34},${midline + 30} ${APEX_X},${midline - 34} ${APEX_X + 22},${midline + 30}`}
-        fill="none"
-        stroke="var(--text-dim)"
-        strokeWidth="1.5"
+      {/* Beam ray connecting score to prism */}
+      <line
+        x1="102"
+        y1={midline}
+        x2={APEX_X - 28}
+        y2={midline}
+        stroke="var(--spec-cyan)"
+        strokeWidth="2"
+        strokeDasharray="3 3"
+        opacity="0.8"
       />
 
-      {bands.map((band) => (
+      {/* The prism itself with subtle refractive glow. */}
+      <polygon
+        points={`${APEX_X - 34},${midline + 30} ${APEX_X},${midline - 34} ${APEX_X + 22},${midline + 30}`}
+        fill="rgba(255, 255, 255, 0.04)"
+        stroke="var(--spec-cyan)"
+        strokeWidth="1.8"
+      />
+
+      {bands.map((band) => {
+        const at = band.feature.interpretable ? labelAt(labelled.indexOf(band)) : null
+        return (
         <g key={band.feature.feature}>
           <path
             data-testid="band"
@@ -134,10 +188,16 @@ export function PrismSplit({ explanation, riskScore, width = 560, height = 300 }
             fill={band.feature.interpretable ? band.colour : 'url(#latent-hatch)'}
             opacity={band.feature.interpretable ? 0.9 : 0.55}
           />
-          {band.feature.interpretable && (
+          {at && (
+            <>
+            <polyline
+              points={`${rightEdge},${at.centre} ${rightEdge + 6},${at.centre} ${LABEL_X - 4},${at.y}`}
+              className="prism__leader"
+              fill="none"
+            />
             <text
-              x={rightEdge + 10}
-              y={(band.y0 + band.y1) / 2 + 4}
+              x={LABEL_X}
+              y={at.y + 4}
               className="prism__label"
             >
               {bandLabel(band.feature)}
@@ -146,14 +206,16 @@ export function PrismSplit({ explanation, riskScore, width = 560, height = 300 }
                 {band.feature.shap_value.toFixed(2)}
               </tspan>
             </text>
+            </>
           )}
         </g>
-      ))}
+        )
+      })}
 
       {latentCount > 0 && latentBand && (
         <text
-          x={rightEdge + 10}
-          y={(latentBand.y0 + latentBand.y1) / 2 + 4}
+          x={LABEL_X}
+          y={labelAt(centres.length - 1).y + 4}
           className="prism__label prism__label--dim"
         >
           {latentCount} latent {latentCount === 1 ? 'factor' : 'factors'}

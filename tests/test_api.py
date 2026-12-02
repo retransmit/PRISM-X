@@ -587,3 +587,30 @@ def test_health_explains_why_no_models_are_served(client, monkeypatch):
     body = client.get("/api/v1/health").json()
     assert body["status"] == "no_models"
     assert "autoencoder" in body["detail"]
+
+
+def test_demo_sessions_are_refused_unless_the_deployment_turns_them_on(client):
+    response = client.post("/api/v1/demo/session", json={"role": "analyst"})
+    assert response.status_code == 404
+    assert "api.demo_login" in response.json()["detail"]
+
+
+def test_a_demo_session_hands_each_persona_its_roles_credentials(client, monkeypatch):
+    monkeypatch.setitem(config.load_config()["api"], "demo_login", True)
+    analyst = client.post("/api/v1/demo/session", json={"role": "analyst"}).json()
+    customer = client.post("/api/v1/demo/session", json={"role": "customer"}).json()
+    admin = client.post("/api/v1/demo/session", json={"role": "admin"}).json()
+    assert analyst["credentials"] == {"analyst": CREDENTIALS["analyst"]}
+    assert customer["credentials"] == {"customer": CREDENTIALS["customer"]}
+    assert admin["credentials"] == CREDENTIALS
+    assert client.post("/api/v1/demo/session", json={"role": "label_feed"}).status_code == 422
+
+
+def test_a_demo_session_never_hands_out_placeholder_or_shared_credentials(client, monkeypatch):
+    monkeypatch.setitem(config.load_config()["api"], "demo_login", True)
+    monkeypatch.setitem(config.load_config()["api"], "credentials", {"analyst": "same-token", "customer": "same-token"})
+    shared = client.post("/api/v1/demo/session", json={"role": "admin"})
+    monkeypatch.setitem(config.load_config()["api"], "credentials", {"analyst": "", "customer": ""})
+    missing = client.post("/api/v1/demo/session", json={"role": "analyst"})
+    assert shared.status_code == 503 and "same" in shared.json()["detail"]
+    assert missing.status_code == 503 and "config.local.yaml" in missing.json()["detail"]

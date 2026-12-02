@@ -212,9 +212,10 @@ _override: str | None = None
 
 
 def get(name: str) -> TrackSchema:
-    if name not in TRACKS:
+    cleaned = name.strip() if isinstance(name, str) else name
+    if cleaned not in TRACKS:
         raise KeyError(f"Unknown track {name!r}. Available: {sorted(TRACKS)}")
-    return TRACKS[name]
+    return TRACKS[cleaned]
 
 
 def active() -> TrackSchema:

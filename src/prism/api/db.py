@@ -27,6 +27,7 @@ from sqlalchemy import (
     Text,
     case,
     create_engine,
+    event,
     func,
     inspect,
     text,
@@ -117,6 +118,9 @@ def _ensure_columns(engine) -> list[str]:
                 added.append(name)
         conn.execute(
             text("CREATE INDEX IF NOT EXISTS ix_transaction_log_card_id ON transaction_log (card_id)")
+        )
+        conn.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_transaction_log_card_id_time ON transaction_log (card_id, time_feature)")
         )
         if "channel_type" in added and "channel" in existing:
             # Rows logged before channel_type existed carried the channel type
@@ -229,6 +233,14 @@ def init_db(database_url: str | None = None):
 
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
     _engine = create_engine(url, future=True, connect_args=connect_args)
+    if url.startswith("sqlite"):
+        @event.listens_for(_engine, "connect")
+        def _set_sqlite_pragma(dbapi_conn, conn_record):
+            cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.close()
     Base.metadata.create_all(_engine)
     _ensure_columns(_engine)
     _ensure_unique_ids(_engine)

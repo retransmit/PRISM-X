@@ -36,6 +36,7 @@ from prism.api import db, schemas
 from prism.api.inference import InferenceEngine
 from prism.api.schemas import (
     DecisionIn,
+    DemoSessionIn,
     DecisionOut,
     DriftOut,
     LiveOut,
@@ -487,6 +488,32 @@ PLACEHOLDER_CREDENTIALS = {
 CREDENTIAL_ROLES = ("analyst", "customer", "label_feed")
 
 
+def _configured_credentials(allowed: tuple[str, ...], what: str) -> dict[str, str]:
+    """The configured token of every role, refused with a 503 unless one of ``allowed``
+    has a token and no token is a placeholder or shared between roles."""
+    configured = config.get("api.credentials", {}) or {}
+    credentials = {
+        name: str(token) for name, token in configured.items() if name in CREDENTIAL_ROLES and token
+    }
+    if not any(name in credentials for name in allowed):
+        raise HTTPException(
+            status_code=503,
+            detail=f"No {what} credentials are configured: set api.credentials "
+            f"({', '.join(allowed)}) in config.local.yaml.",
+        )
+    if any(token in PLACEHOLDER_CREDENTIALS for token in credentials.values()):
+        raise HTTPException(
+            status_code=503,
+            detail="api.credentials still holds a placeholder from config.local.yaml.example; set real tokens.",
+        )
+    if len(set(credentials.values())) < len(credentials):
+        raise HTTPException(
+            status_code=503,
+            detail="api.credentials gives the same token to more than one role; each role needs its own.",
+        )
+    return credentials
+
+
 def _role_from_credential(allowed: tuple[str, ...], what: str):
     """A dependency answering the role whose credential the request carries, refusing
     any role outside ``allowed``.
@@ -496,26 +523,7 @@ def _role_from_credential(allowed: tuple[str, ...], what: str):
     """
 
     def role(authorization: str | None = Header(default=None)) -> str:
-        configured = config.get("api.credentials", {}) or {}
-        credentials = {
-            name: str(token) for name, token in configured.items() if name in CREDENTIAL_ROLES and token
-        }
-        if not any(name in credentials for name in allowed):
-            raise HTTPException(
-                status_code=503,
-                detail=f"No {what} credentials are configured: set api.credentials "
-                f"({', '.join(allowed)}) in config.local.yaml.",
-            )
-        if any(token in PLACEHOLDER_CREDENTIALS for token in credentials.values()):
-            raise HTTPException(
-                status_code=503,
-                detail="api.credentials still holds a placeholder from config.local.yaml.example; set real tokens.",
-            )
-        if len(set(credentials.values())) < len(credentials):
-            raise HTTPException(
-                status_code=503,
-                detail="api.credentials gives the same token to more than one role; each role needs its own.",
-            )
+        credentials = _configured_credentials(allowed, what)
         scheme, _, token = (authorization or "").partition(" ")
         token = token.strip()
         if scheme.lower() != "bearer" or not token:
@@ -541,6 +549,24 @@ def _role_from_credential(allowed: tuple[str, ...], what: str):
 
 _actor_from_credential = _role_from_credential(("analyst", "customer"), "verdict")
 _label_feed_from_credential = _role_from_credential(("label_feed",), "label")
+
+# The verdict roles each demo persona acts as. The label feed is never handed out.
+DEMO_PERSONA_ROLES = {"analyst": ("analyst",), "customer": ("customer",), "admin": ("analyst", "customer")}
+
+
+@app.post("/api/v1/demo/session")
+def demo_session(session: DemoSessionIn) -> dict:
+    """The verdict credentials of a demo persona's roles, so a demo signs in with one
+    click. Anyone who can reach the service can ask, so it answers only when the
+    deployment sets api.demo_login, which a deployment real people use never does."""
+    if not config.get("api.demo_login", False):
+        raise HTTPException(
+            status_code=404,
+            detail="Demo login is off on this service (api.demo_login); verdicts need each role's own credential.",
+        )
+    roles = DEMO_PERSONA_ROLES[session.role]
+    credentials = _configured_credentials(roles, "verdict")
+    return {"role": session.role, "credentials": {name: credentials[name] for name in roles if name in credentials}}
 
 
 def _live_track_only() -> tracks.TrackSchema:

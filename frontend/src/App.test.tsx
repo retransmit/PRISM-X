@@ -75,7 +75,7 @@ describe('App', () => {
     expect(screen.getByText('31.5 ms')).toBeInTheDocument()
     // Demo step 4: the decision counters move by one on the Overall board.
     expect(screen.getByText('decided')).toBeInTheDocument()
-    expect(screen.getByText('customer responses')).toBeInTheDocument()
+    expect(screen.getByText('audit events')).toBeInTheDocument()
   })
 
   it('opens the explanation drawer when a row is selected', async () => {
@@ -132,6 +132,43 @@ describe('App', () => {
   })
 
   it('switches board and records it in the hash', async () => {
+    stubApi()
+    render(<App />)
+    await userEvent.click(screen.getByRole('tab', { name: 'Analyst' }))
+    expect(window.location.hash).toBe('#analyst')
+    expect(screen.getByRole('tab', { name: 'Analyst' })).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('opens the home page when hash is #home and quotes the service, not numbers of its own', async () => {
+    stubApi()
+    window.location.hash = '#home'
+    render(<App />)
+
+    expect(screen.getByRole('heading', { name: /Real-Time Fraud Detection/i })).toBeInTheDocument()
+    await waitFor(() => expect(screen.getAllByText('31.5 ms').length).toBeGreaterThan(0))
+    expect(document.body.textContent).not.toMatch(/SLA|SOC2|certified|testimonial/i)
+  })
+
+  it('opens the live board when its button is clicked on the home page', async () => {
+    stubApi()
+    window.location.hash = '#home'
+    render(<App />)
+
+    await userEvent.click(screen.getAllByRole('button', { name: /Open the Live Board/i })[0])
+
+    expect(window.location.hash).toBe('#overall')
+  })
+
+  it('opens the login page when hash is #login', async () => {
+    stubApi()
+    window.location.hash = '#login'
+    render(<App />)
+
+    expect(screen.getByRole('heading', { name: /Security & Operations Login/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Sign In as Demo Analyst/i })).toBeInTheDocument()
+  })
+
+  it('opens the Customer board from its tab', async () => {
     stubApi()
     render(<App />)
     await userEvent.click(screen.getByRole('tab', { name: 'Customer' }))

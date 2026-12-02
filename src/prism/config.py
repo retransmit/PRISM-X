@@ -71,7 +71,8 @@ def get(dotted_key: str, default: Any = _MISSING) -> Any:
     """
     variable = ENV_OVERRIDES.get(dotted_key)
     if variable and os.environ.get(variable):
-        return os.environ[variable]
+        val = os.environ[variable]
+        return val.strip() if isinstance(val, str) else val
     node: Any = load_config()
     for part in dotted_key.split("."):
         if not isinstance(node, dict) or part not in node:

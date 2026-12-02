@@ -45,7 +45,11 @@ export function AlertQueue({ rows, selectedId, onSelect }: Props) {
             <td className="num">{row.transaction_id}</td>
             <td className="num">{formatAmount(row.amount, row.currency)}</td>
             <td><RiskBand score={row.risk_score} flagged={row.flagged} /></td>
-            <td>{statusLabel(row)}</td>
+            <td>
+              <span className="status-pill" data-status={statusLabel(row)}>
+                {statusLabel(row)}
+              </span>
+            </td>
           </tr>
         ))}
       </tbody>
