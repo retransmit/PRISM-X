@@ -28,6 +28,7 @@ def main() -> None:
         workers=processes,
         proxy_headers=True,
         forwarded_allow_ips=str(config.get("api.forwarded_allow_ips")),
+        timeout_keep_alive=int(config.get("api.keep_alive_seconds")),
         log_config=logs.uvicorn_log_config(),
     )
 

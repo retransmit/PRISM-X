@@ -75,3 +75,18 @@ def test_the_image_installs_the_generator_with_its_own_requirements():
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "-e ./generator" in dockerfile
     assert "--no-deps -e ./generator" not in dockerfile
+
+
+def test_serve_keeps_idle_connections_longer_than_a_client_would(monkeypatch):
+    """A server that closes an idle connection just as a client reuses it drops that
+    request (httpx and uvicorn both default to 5 s); the service keeps them longer."""
+    import uvicorn
+
+    from prism import config
+    from prism.api import serve
+
+    seen: dict = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: seen.update(app=app, **kwargs))
+    serve.main()
+    assert seen["timeout_keep_alive"] == int(config.get("api.keep_alive_seconds"))
+    assert seen["timeout_keep_alive"] > 5

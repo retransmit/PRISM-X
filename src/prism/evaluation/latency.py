@@ -102,12 +102,15 @@ def measure_explain_latency(
     # what it derived), never the bare payload.
     for index in range(warmup):
         result = engine.score(payloads[index % len(payloads)])
-        engine.explain(result["frame"], raw=result.get("features", payloads[index % len(payloads)]))
+        raw = result.get("features", payloads[index % len(payloads)])
+        engine.explain(engine.frame_for(raw), raw=raw)
     timings: list[float] = []
     for payload in payloads:
         result = engine.score(payload)
-        frame, raw = result["frame"], result.get("features", payload)
+        raw = result.get("features", payload)
+        # The frame is built inside the timed span: the worker builds it to explain.
         started = time.perf_counter()
+        frame = engine.frame_for(raw)
         engine.explain(frame, raw=raw)
         timings.append((time.perf_counter() - started) * 1000.0)
     return _report(timings, budget_ms)

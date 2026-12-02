@@ -114,7 +114,7 @@ def test_clearing_amount_is_a_lower_amount_the_model_clears(trained):
     model_dir, _, fraud_payload = trained
     engine = InferenceEngine(model_dir).load()
     features = {k: v for k, v in fraud_payload.items() if k != "transaction_id"}
-    frame = engine.score(features)["frame"]
+    frame = engine.frame_for(engine.score(features)["features"])
 
     cleared_at = engine.clearing_amount(frame, features)
     if cleared_at is None:
@@ -489,9 +489,9 @@ def test_clearing_reports_whether_every_lower_amount_clears(trained):
     engine.models["xgboost"] = Bumpy()
     engine.thresholds["xgboost"] = 0.5
     result = engine.score({**normal_payload, "Amount": 5_000.0}, history=[])
-    clearing = engine.clearing(result["frame"], result["features"])
+    clearing = engine.clearing(engine.frame_for(result["features"]), result["features"])
     assert clearing is not None and clearing["monotone"] is False
-    assert engine.clearing_amount(result["frame"], result["features"]) == clearing["amount"]
+    assert engine.clearing_amount(engine.frame_for(result["features"]), result["features"]) == clearing["amount"]
 
 
 def test_a_non_ascii_credential_is_401(client, trained):
@@ -508,7 +508,7 @@ def test_a_non_ascii_credential_is_401(client, trained):
 def test_a_failing_challenger_keeps_the_explanation(client, trained, monkeypatch):
     _, _, fraud_payload = trained
     engine = app.dependency_overrides[get_engine]()
-    monkeypatch.setattr(engine, "score_challengers", lambda frame: (_ for _ in ()).throw(RuntimeError("challenger down")))
+    monkeypatch.setattr(engine, "challenger_scores", lambda features: (_ for _ in ()).throw(RuntimeError("challenger down")))
     body = client.post("/api/v1/predict", json=fraud_payload).json()
     assert body["flagged"]
     drain_all()

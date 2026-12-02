@@ -106,7 +106,10 @@ def test_explain_latency_times_only_the_explanation():
             self.scored += 1
             # The service explains the enriched dict (inputs plus what it derived),
             # never the bare payload; the harness must do the same.
-            return {"frame": features, "features": {**features, "derived": 1.0}}
+            return {"features": {**features, "derived": 1.0}}
+
+        def frame_for(self, features):
+            return features
 
         def explain(self, frame, raw=None):
             self.explained += 1

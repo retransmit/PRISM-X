@@ -137,6 +137,11 @@ class AutoencoderModel(FraudModel):
     def risk_score(self, X: ArrayLike) -> np.ndarray:
         return self._calibrator.transform(self._reconstruction_error(self._expander.transform(X)))
 
+    def risk_score_array(self, X: np.ndarray, feature_names: list[str]) -> np.ndarray:
+        """``risk_score`` on rows in ``feature_names`` order: the same float32 input to
+        the same network, built without a DataFrame."""
+        return self._calibrator.transform(self._reconstruction_error(self._expander.transform_array(X, feature_names)))
+
     @property
     def expander(self) -> CategoricalExpander:
         return self._expander

@@ -84,6 +84,39 @@ class XGBoostModel(FraudModel):
         assert self._model is not None, "call fit() first"
         return self._model.predict_proba(self.with_categories(X))[:, 1]
 
+    def risk_score_array(self, X: np.ndarray, feature_names: list[str]) -> np.ndarray:
+        """``risk_score`` on rows already in ``feature_names`` order, without pandas.
+
+        ``with_categories`` hands XGBoost each code's position among the training
+        codes (a pandas Categorical), not the code itself, and NaN for a code unseen in
+        training; the array gets the same positions. Refuses columns in any order but
+        the one the model was fitted on, since an array carries no names.
+        """
+        assert self._model is not None, "call fit() first"
+        if self.feature_names and list(feature_names) != self.feature_names:
+            raise ValueError("The rows are not in the order the model was fitted on.")
+        masks = self._category_masks(feature_names)
+        if masks:
+            X = np.array(X, dtype=np.float64, copy=True)
+            for index, known in masks:
+                column = X[:, index]
+                position = np.searchsorted(known, column)
+                found = position < len(known)
+                found[found] = known[position[found]] == column[found]
+                X[:, index] = np.where(found, position, np.nan)
+        return self._model.predict_proba(X)[:, 1]
+
+    def _category_masks(self, feature_names: list[str]) -> list[tuple[int, np.ndarray]]:
+        key = tuple(feature_names)
+        cached = getattr(self, "_masks", None)
+        if cached is None or cached[0] != key:
+            position = {name: index for index, name in enumerate(feature_names)}
+            masks = [
+                (position[c], np.asarray(self.categories[c], dtype=np.float64)) for c in self.categorical_columns
+            ]
+            self._masks = (key, masks)
+        return self._masks[1]
+
     @property
     def booster(self):
         """The raw booster, for shap.TreeExplainer."""

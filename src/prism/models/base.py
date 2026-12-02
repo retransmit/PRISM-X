@@ -156,6 +156,26 @@ class CategoricalExpander:
             blocks.append(block)
         return np.hstack(blocks)
 
+    def transform_array(self, X: np.ndarray, feature_names: Sequence[str]) -> np.ndarray:
+        """``transform`` for rows given as an array in ``feature_names`` order: the same
+        numeric block, in the same column order, and the same indicators."""
+        names = list(feature_names)
+        if not self.columns:
+            return np.asarray(X, dtype=np.float32)
+        position = {name: index for index, name in enumerate(names)}
+        numeric = [position[n] for n in names if n not in self.columns]
+        if self.numeric_width and len(numeric) != self.numeric_width:
+            raise ValueError(f"Expected {self.numeric_width} numeric columns, got {len(numeric)}.")
+        blocks = [np.asarray(X[:, numeric], dtype=np.float32)]
+        for column in self.columns:
+            codes = X[:, position[column]]
+            known = self.categories[column]
+            block = np.zeros((len(X), len(known)), dtype=np.float32)
+            for j, code in enumerate(known):
+                block[:, j] = codes == code
+            blocks.append(block)
+        return np.hstack(blocks)
+
     def state(self) -> dict:
         return {
             "columns": list(self.columns),

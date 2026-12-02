@@ -105,3 +105,31 @@ def test_ulb_splits_are_unchanged():
     stratified = prepare_splits(ulb, schema=tracks.ULB)
     assert stratified.encoder is None and stratified.track == "ulb"
     assert len(stratified.X_test) == 400
+
+
+def test_the_one_row_transform_equals_the_dataframe_transform_bit_for_bit(frame, splits):
+    from prism.data.preprocess import RowTransform
+
+    compiled = RowTransform(splits.scaler, splits.feature_names, list(splits.scale_columns),
+                            encoder=splits.encoder, categorical_columns=splits.categorical_columns)
+    rows = [frame.loc[i].to_dict() for i in list(splits.X_test.index[:300]) + list(splits.X_train.index[:100])]
+    unseen = dict(rows[0], gateway_provider="NEWPAY", mcc="0000")
+    rows.append(unseen)
+    for row in rows:
+        expected = transform_features(
+            row, splits.scaler, splits.feature_names, list(splits.scale_columns),
+            encoder=splits.encoder, categorical_columns=splits.categorical_columns,
+        ).to_numpy(dtype=np.float64)[0]
+        assert np.array_equal(compiled(row), expected, equal_nan=True)
+    assert compiled(unseen)[splits.feature_names.index("gateway_provider")] == UNKNOWN_CODE
+
+
+def test_the_one_row_transform_refuses_a_payload_missing_a_feature(frame, splits):
+    from prism.data.preprocess import RowTransform
+
+    compiled = RowTransform(splits.scaler, splits.feature_names, list(splits.scale_columns),
+                            encoder=splits.encoder, categorical_columns=splits.categorical_columns)
+    row = frame.loc[splits.X_test.index[0]].to_dict()
+    del row[splits.feature_names[0]]
+    with pytest.raises(ValueError, match="missing required features"):
+        compiled(row)

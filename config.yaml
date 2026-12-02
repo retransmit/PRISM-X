@@ -122,6 +122,10 @@ api:
   # X-Forwarded-* headers it trusts (the dashboard's nginx in the compose file).
   processes: 1
   forwarded_allow_ips: "127.0.0.1"
+  # Seconds an idle connection stays open. Longer than a client's own idle limit (5 s
+  # for httpx, 60 s for many load balancers), or a request sent on a connection the
+  # server is closing at that instant is dropped.
+  keep_alive_seconds: 75
   model_dir: models
   database_url: sqlite:///prism_audit.db
   # Connections each process may hold to a Postgres log: a pool and its overflow. Across

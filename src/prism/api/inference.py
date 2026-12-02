@@ -28,7 +28,7 @@ import pandas as pd
 from prism import config, tracks
 
 log = logging.getLogger("prism.inference")
-from prism.data.preprocess import load_encoder, load_scaler, transform_features
+from prism.data.preprocess import RowTransform, load_encoder, load_scaler, transform_features
 from prism.explain import artifacts
 from prism.explain.cases import CaseIndex
 from prism.explain.narrative import driver_sentence, plain_english
@@ -237,8 +237,9 @@ class InferenceEngine:
         Paying that once here keeps it out of the first alert an analyst sees.
         The warm-up row is discarded from the latency the service reports.
         """
+        self._check_array_paths(self.derive(self._synthetic_row(), []))
         result = self.score(self._synthetic_row(), history=[])
-        self.explain(result["frame"], raw=result["features"])
+        self.explain(self.frame_for(result["features"]), raw=result["features"])
         # The request contract (Indian track) takes seconds to load the first time; loaded
         # here, before the service reports ready, not on its first payment.
         if self.schema.contract_feed is not None:
@@ -294,9 +295,62 @@ class InferenceEngine:
         )
 
     def _score_one(self, name: str, frame: pd.DataFrame) -> dict:
-        risk = float(self.models[name].risk_score(frame)[0])
+        return self._verdict(name, float(self.models[name].risk_score(frame)[0]))
+
+    def _verdict(self, name: str, risk: float) -> dict:
         threshold = self.threshold_for(name)
         return {"model_name": name, "risk_score": risk, "threshold": threshold, "flagged": risk >= threshold}
+
+    def _row_transform(self) -> RowTransform:
+        """The compiled one-row transform for the scaler and encoder loaded now."""
+        key = (id(self.scaler), id(self.encoder), tuple(self.feature_order))
+        cached = getattr(self, "_row", None)
+        if cached is None or cached[0] != key:
+            transform = RowTransform(
+                self.scaler,
+                self.feature_order,
+                self.scale_columns,
+                encoder=self.encoder,
+                categorical_columns=self.schema.categorical_columns,
+            )
+            self._row = (key, transform)
+        return self._row[1]
+
+    def _check_array_paths(self, full: dict[str, float | str]) -> None:
+        """Score one row both ways for every model with an array path; a model whose
+        array path raises or answers a different number scores the DataFrame from then
+        on. A library upgrade that moves what the array path replicates is caught here,
+        at load, not as a quietly different score."""
+        disabled = set()
+        frame = self._to_frame(full)
+        for name in self.models:
+            scorer = self._array_scorer(name)
+            if scorer is None:
+                continue
+            try:
+                same = float(scorer(self._row_transform()(full)[None, :], self.feature_order)[0]) == float(
+                    self.models[name].risk_score(frame)[0]
+                )
+            except Exception as exc:  # noqa: BLE001  any failure means: use the DataFrame
+                log.warning("%s: the array path failed its check (%s); scoring the DataFrame", name, exc)
+                same = None
+            if same is False:
+                log.warning("%s: the array path disagrees with the DataFrame path; scoring the DataFrame", name)
+            if not same:
+                disabled.add(name)
+        self._array_disabled = disabled
+
+    def _array_scorer(self, name: str):
+        """The model's array path, when it has one, was fitted on the serving column order
+        and passed the load-time check; otherwise None, and the model scores the DataFrame."""
+        if name in getattr(self, "_array_disabled", ()):
+            return None
+        model = self.models[name]
+        scorer = getattr(type(model), "risk_score_array", None)
+        fitted = getattr(model, "feature_names", None) or []
+        if scorer is None or (fitted and list(fitted) != self.feature_order):
+            return None
+        return model.risk_score_array
 
     def score(
         self,
@@ -307,16 +361,16 @@ class InferenceEngine:
         """Score one transaction with the champion (the default) or the named models.
 
         The reported latency is engine time: the derivation, the transform and
-        the models scored here. Challengers run off the request path through
-        ``score_challengers`` on the frame this call returns. The audit-log
+        the models scored here. Challengers run off the request path, in the
+        worker, through ``challenger_scores`` on the derived features this call
+        returns. The audit-log
         lookup that supplies ``history`` runs in the endpoint before this clock
         starts; on SQLite it costs about a millisecond.
         """
         started = time.perf_counter()
         full = self.derive(features, history)
-        frame = self._to_frame(full)
         names = list(models) if models is not None else [self.primary]
-        scores = [self._score_one(name, frame) for name in names]
+        scores = self._scores_for(full, names)
         primary = next((s for s in scores if s["model_name"] == self.primary), scores[0])
         latency_ms = (time.perf_counter() - started) * 1000
         self._latencies.append(latency_ms)
@@ -327,13 +381,38 @@ class InferenceEngine:
             "risk_score": primary["risk_score"],
             "flagged": primary["flagged"],
             "latency_ms": latency_ms,
-            "frame": frame,
+            # The model frame is built by frame_for(result["features"]) when something
+            # needs it (an explanation, the worker); scoring does not.
             "features": full,
         }
 
     def score_challengers(self, frame: pd.DataFrame) -> list[dict]:
         """Every model but the champion, on the frame the champion scored."""
         return [self._score_one(name, frame) for name in self.models if name != self.primary]
+
+    def challenger_scores(self, features: dict[str, float | str]) -> list[dict]:
+        """Every model but the champion, on features that already carry their derived
+        columns (a row's stored request), through the array path where a model has one."""
+        return self._scores_for(features, [name for name in self.models if name != self.primary])
+
+    def _scores_for(self, full: dict[str, float | str], names: Sequence[str]) -> list[dict]:
+        """The named models' verdicts on one derived row. A model with an array path
+        scores the compiled row (the same numbers as the DataFrame path, pinned by the
+        tests, at a fraction of the CPU); any other model scores the DataFrame."""
+        row = None
+        frame = None
+        scores = []
+        for name in names:
+            array_scorer = self._array_scorer(name)
+            if array_scorer is not None:
+                if row is None:
+                    row = self._row_transform()(full)
+                scores.append(self._verdict(name, float(array_scorer(row[None, :], self.feature_order)[0])))
+            else:
+                if frame is None:
+                    frame = self._to_frame(full)
+                scores.append(self._score_one(name, frame))
+        return scores
 
     def explain(
         self,

@@ -107,7 +107,7 @@ def test_engine_derives_velocity_from_the_history_it_is_given(engine, deployment
     t = float(normal["tx_time_seconds"])
     busy = engine.score(normal, history=[(t - 60.0, 100.0, "5411", "CP_POS_CHIP"), (t - 30.0, 50.0, "5812", "CNP_WEB")])
     assert busy["features"]["card_tx_1h"] == 2.0 and busy["features"]["card_amount_24h"] == 150.0
-    assert busy["frame"].columns.tolist() == engine.feature_order
+    assert engine.frame_for(busy["features"]).columns.tolist() == engine.feature_order
 
 
 def test_predict_scores_an_indian_row_and_the_log_becomes_its_history(client, deployment):
@@ -225,7 +225,7 @@ def test_the_counterfactual_sweep_moves_the_limit_ratio_with_the_amount(engine, 
     engine.models["xgboost"] = Recorder()
     engine.thresholds["xgboost"] = 0.5
     result = engine.score(fraud, history=[])
-    engine.clearing(result["frame"], result["features"])
+    engine.clearing(engine.frame_for(result["features"]), result["features"])
 
     swept = seen["frame"]
     assert len(swept) == int(config.get("explain.counterfactual_steps", 200))
@@ -294,3 +294,79 @@ def test_loading_the_engine_loads_the_contract_before_the_first_payment(deployme
     model_dir, _, _ = deployment
     InferenceEngine(model_dir, track="india").load()
     assert calls["n"] >= 1
+
+
+def test_the_served_score_equals_the_dataframe_score_bit_for_bit(engine, deployment, india_stem):
+    """Scoring runs on an array for speed; the champion's number must be the one the
+    DataFrame path gives, an unseen category included."""
+    frame = add_velocity_features(india.load_india(india_stem))
+    payloads = [payload_from(row, f"eq-{i}") for i, (_, row) in enumerate(frame.head(250).iterrows())]
+    _, normal, fraud = deployment
+    payloads += [normal, fraud, {**normal, "gateway_provider": "NEWPAY", "mcc": "0000"}]
+    model = engine.models["xgboost"]
+    for payload in payloads:
+        result = engine.score(payload, history=[])
+        expected = float(model.risk_score(engine.frame_for(result["features"]))[0])
+        assert result["risk_score"] == expected
+
+
+def test_a_model_fitted_on_another_column_order_scores_through_the_dataframe(engine, deployment, monkeypatch):
+    _, normal, _ = deployment
+    model = engine.models["xgboost"]
+    expected = engine.score(normal, history=[])["risk_score"]
+    monkeypatch.setattr(model, "feature_names", list(reversed(engine.feature_order)))
+    called = {"frame": 0}
+    original = type(model).risk_score
+
+    def counted(self, X):
+        called["frame"] += 1
+        return original(self, X.reindex(columns=engine.feature_order))
+
+    monkeypatch.setattr(type(model), "risk_score", counted)
+    assert engine.score(normal, history=[])["risk_score"] == expected
+    assert called["frame"] == 1
+
+
+def test_the_challengers_score_the_same_on_the_array_path_bit_for_bit(engine, deployment, india_stem):
+    """The worker scores challengers on the compiled row; the numbers must be the
+    DataFrame path's, an unseen category included."""
+    frame = add_velocity_features(india.load_india(india_stem))
+    _, normal, fraud = deployment
+    payloads = [payload_from(row, f"ch-{i}") for i, (_, row) in enumerate(frame.head(200).iterrows())]
+    payloads += [normal, fraud, {**normal, "gateway_provider": "NEWPAY", "mcc": "0000"}]
+    for payload in payloads:
+        full = engine.score(payload, history=[])["features"]
+        assert engine.challenger_scores(full) == engine.score_challengers(engine.frame_for(full))
+
+
+def test_the_autoencoder_scores_the_same_on_the_array_path_bit_for_bit(india_stem):
+    frame = add_velocity_features(india.load_india(india_stem))
+    splits = prepare_splits(frame, schema=INDIA)
+    model = build("autoencoder", categorical_columns=splits.categorical_columns, epochs=1).fit(
+        splits.X_train, splits.y_train
+    )
+    rows = splits.X_test.head(300)
+    # One row at a time, as the worker scores: a batch's matrix products differ from a
+    # single row's in the last bits whichever path builds the input.
+    expected = np.array([model.risk_score(rows.iloc[[i]])[0] for i in range(len(rows))])
+    names = list(rows.columns)
+    got = np.array([model.risk_score_array(rows.iloc[[i]].to_numpy(dtype=np.float64), names)[0]
+                    for i in range(len(rows))])
+    assert np.array_equal(got, expected)
+
+
+def test_a_model_whose_array_path_disagrees_at_load_scores_the_dataframe(deployment, monkeypatch):
+    from prism.models.xgb import XGBoostModel
+
+    model_dir, normal, _ = deployment
+    original = XGBoostModel.risk_score_array
+    monkeypatch.setattr(XGBoostModel, "risk_score_array", lambda self, X, names: 1.0 - original(self, X, names))
+    engine = InferenceEngine(model_dir, track="india").load()
+    assert engine._array_scorer("xgboost") is None
+    result = engine.score(normal, history=[])
+    expected = float(engine.models["xgboost"].risk_score(engine.frame_for(result["features"]))[0])
+    assert result["risk_score"] == expected
+
+
+def test_every_shipped_array_path_passes_its_load_check(engine):
+    assert all(engine._array_scorer(name) is not None for name in engine.models)

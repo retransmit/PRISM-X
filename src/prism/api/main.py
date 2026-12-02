@@ -445,7 +445,7 @@ def explain(
         result = active.score(features, history=_history_for(active, features))
     except (ValueError, KeyError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return active.explain(result["frame"], raw=result["features"]) or {}
+    return active.explain(active.frame_for(result["features"]), raw=result["features"]) or {}
 
 
 @app.get("/api/v1/metrics", response_model=MetricsOut)

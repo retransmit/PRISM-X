@@ -167,10 +167,10 @@ def test_a_failing_challenger_still_leaves_the_alert_its_explanation(engine, tra
     _, _, fraud = trained
     _score_and_log(engine, fraud)
 
-    def down(frame):
+    def down(features):
         raise RuntimeError("challenger down")
 
-    monkeypatch.setattr(engine, "score_challengers", down)
+    monkeypatch.setattr(engine, "challenger_scores", down)
     worker.drain(_engines(engine))
 
     row = _row("txn-fraud")

@@ -62,6 +62,39 @@ class IsolationForestModel(FraudModel):
     def risk_score(self, X: ArrayLike) -> np.ndarray:
         return self._calibrator.transform(self._raw_scores(self._expander.transform(X)))
 
+    def risk_score_array(self, X: np.ndarray, feature_names: list[str]) -> np.ndarray:
+        """``risk_score`` on rows in ``feature_names`` order, without pandas or joblib.
+
+        scikit-learn scores a few rows by dispatching one joblib job per tree, which
+        costs about 45 ms a payment over 200 trees. This walks the same trees with
+        the same compiled ``tree_.apply`` on the same float32 matrix and sums the
+        depths in the same tree order, so the score is identical (the tests pin it).
+        """
+        assert self._model is not None, "call fit() first"
+        return self._calibrator.transform(self._raw_array(self._expander.transform_array(X, feature_names)))
+
+    def _raw_array(self, matrix: np.ndarray) -> np.ndarray:
+        from sklearn.ensemble._iforest import _average_path_length
+
+        forest = self._model
+        matrix = np.ascontiguousarray(matrix, dtype=np.float32)
+        if matrix.shape[1] != forest.n_features_in_:
+            raise ValueError(f"Expected {forest.n_features_in_} columns, got {matrix.shape[1]}.")
+        subsample = forest._max_features != matrix.shape[1]
+        depths = np.zeros(matrix.shape[0], order="f")
+        for index, (tree, features) in enumerate(zip(forest.estimators_, forest.estimators_features_)):
+            subset = np.ascontiguousarray(matrix[:, features]) if subsample else matrix
+            leaves = tree.tree_.apply(subset)
+            depths += (
+                forest._decision_path_lengths[index][leaves]
+                + forest._average_path_length_per_tree[index][leaves]
+                - 1.0
+            )
+        denominator = len(forest.estimators_) * _average_path_length([forest._max_samples])
+        scores = 2 ** (-np.divide(depths, denominator, out=np.ones_like(depths), where=denominator != 0))
+        # score_samples answers -scores and _raw_scores negates it back: the raw risk is scores.
+        return scores
+
     def save(self, model_dir: Path) -> Path:
         model_dir.mkdir(parents=True, exist_ok=True)
         path = model_dir / f"{self.name}.joblib"

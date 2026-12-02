@@ -96,18 +96,18 @@ def complete(engines: BundleEngines, row: db.PendingRow) -> tuple[list[dict[str,
     try:
         engine = engines.matching(row.bundle_id, row.model_fingerprint)
         features = {k: v for k, v in row.request.items() if k not in ("transaction_id", "merchant")}
-        frame = engine.frame_for(features)
     except Exception as exc:  # noqa: BLE001  recorded on the row by drain
         raise CompletionFailed(f"{type(exc).__name__}: {exc}", scores, None) from exc
     errors: list[str] = []
     try:
-        scores = scores + engine.score_challengers(frame)
+        # The challengers score the row as an array; only an explanation needs the frame.
+        scores = scores + engine.challenger_scores(features)
     except Exception as exc:  # noqa: BLE001
         errors.append(f"challengers: {type(exc).__name__}: {exc}")
     explanation = None
     if row.flagged or not config.get("api.explain_when_flagged_only", True):
         try:
-            explanation = engine.explain(frame, raw=features)
+            explanation = engine.explain(engine.frame_for(features), raw=features)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"explanation: {type(exc).__name__}: {exc}")
     if errors:

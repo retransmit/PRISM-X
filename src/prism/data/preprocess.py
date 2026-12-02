@@ -260,6 +260,75 @@ def transform_features(
     return frame
 
 
+class RowTransform:
+    """``transform_features`` for one payment, compiled to plain lookups and NumPy.
+
+    The service scores one row at a time, where pandas and scikit-learn spend about
+    13 ms of CPU building and checking a one-row frame. This does the same arithmetic
+    on an array: the encoder's categories become dictionaries (a value unseen in
+    training is UNKNOWN_CODE), the scaler's mean and scale are applied to the same
+    columns in the same order. The result equals ``transform_features(...).to_numpy()``
+    bit for bit, which the tests pin; the DataFrame path stays the one for training,
+    the worker and explanations.
+    """
+
+    def __init__(
+        self,
+        scaler: StandardScaler,
+        feature_names: list[str],
+        scale_columns: list[str],
+        encoder: OrdinalEncoder | None = None,
+        categorical_columns: tuple[str, ...] = (),
+    ) -> None:
+        categorical = list(categorical_columns)
+        if categorical and encoder is None:
+            raise ValueError("categorical_columns given without the fitted encoder")
+        self.feature_names = list(feature_names)
+        position = {name: index for index, name in enumerate(self.feature_names)}
+        self._codes: dict[str, dict[str, int]] = {
+            column: {str(value): code for code, value in enumerate(encoder.categories_[index])}
+            for index, column in enumerate(categorical)
+        } if categorical else {}
+        # A missing value (None or NaN) is coded by the encoder itself, through the same
+        # astype(str) the DataFrame path applies, so the two paths agree whatever pandas
+        # makes of it.
+        self._missing: dict[str, float] = {}
+        if categorical:
+            missing = pd.DataFrame({column: [None] for column in categorical})[categorical].astype(str)
+            coded = encoder.transform(missing).astype(np.int64)[0]
+            self._missing = {column: float(code) for column, code in zip(categorical, coded)}
+        self._scaled = np.array([position[c] for c in scale_columns], dtype=np.intp)
+        self._mean = scaler.mean_ if getattr(scaler, "with_mean", True) and scaler.mean_ is not None else None
+        self._scale = scaler.scale_ if getattr(scaler, "with_std", True) and scaler.scale_ is not None else None
+
+    def __call__(self, row: dict[str, Any]) -> np.ndarray:
+        missing = [c for c in self.feature_names if c not in row]
+        if missing:
+            raise ValueError(f"Payload is missing required features: {missing}")
+        out = np.empty(len(self.feature_names), dtype=np.float64)
+        for index, name in enumerate(self.feature_names):
+            value = row[name]
+            codes = self._codes.get(name)
+            if codes is not None:
+                if value is None or (isinstance(value, float) and np.isnan(value)):
+                    out[index] = self._missing[name]
+                else:
+                    out[index] = codes.get(str(value), UNKNOWN_CODE)
+            else:
+                out[index] = np.nan if value is None else float(value)
+        if self._scaled.size:
+            values = out[self._scaled]
+            if np.isinf(values).any():
+                # The scaler refuses infinity (it allows NaN); so does this path.
+                raise ValueError("Input contains infinity.")
+            if self._mean is not None:
+                values = values - self._mean
+            if self._scale is not None:
+                values = values / self._scale
+            out[self._scaled] = values
+        return out
+
+
 def save_scaler(scaler: StandardScaler, path: Path | None = None) -> Path:
     target = path or tracks.active().model_dir / "scaler.joblib"
     target.parent.mkdir(parents=True, exist_ok=True)
