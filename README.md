@@ -11,7 +11,10 @@ every number committed beside it.
 
 - Scores each request with the champion model on the request path and
   answers; the challengers' scores and the alert's explanation follow onto the
-  audit row (`src/prism/api/main.py`).
+  audit row (`src/prism/api/main.py`). One payment is scored as an array, not a
+  one-row DataFrame: the same score bit for bit at a fraction of the CPU, and a
+  model whose array path disagrees with its DataFrame path at load is scored on
+  the DataFrame instead (`src/prism/data/preprocess.py` `RowTransform`).
 - Explains every alert from measured facts: where the amount sits among all
   transactions, the daily cycle, which characteristics are out of range, how
   many of the most similar transactions were fraud, and the amount at which it
@@ -35,6 +38,10 @@ every number committed beside it.
   the label, and refuses a feature above the track's ceiling unless the
   configuration allows it with a reason
   (`reports/metrics/<track>/shortcut_audit.json`).
+- Runs as the bank's own deployment: Docker Compose with Postgres, migrations,
+  the service, workers that finish each payment's record after the answer, the
+  bank's sign-in, Prometheus metrics and JSON logs, and a load test that states
+  what the stack carries on stated hardware (`compose.yaml`, `deploy/`).
 
 Three detectors run behind one interface: an Isolation Forest, a PyTorch
 autoencoder trained on legitimate rows, and a cost-weighted XGBoost. Each is
@@ -61,6 +68,7 @@ publishes none for this interpreter).
 
 ```bash
 python -m venv .venv
+source .venv/bin/activate        # Linux and macOS; on Windows:
 .venv\Scripts\activate          # PowerShell: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 pip install -e .
@@ -109,9 +117,13 @@ committed. The service, the replay and the dashboard:
 
 ```bash
 uvicorn prism.api.main:app                       # service on :8000, serving the configured track
-python simulator/stream.py --track india --rate 1.5   # replays data/raw/india/demo_in in time order
+PRISM_SCORER_TOKEN=<scorer> python simulator/stream.py --track india --rate 1.5   # replays data/raw/india/demo_in in time order
 cd frontend && npm run dev                       # dashboard on :5173
 ```
+
+Every endpoint but the health checks needs a role's token (see "Sign-in and roles"); in
+development they are the `api.credentials` in `config.local.yaml`, and the replay takes the
+scorer's from `PRISM_SCORER_TOKEN`.
 
 ### The audit log and the worker
 
@@ -199,8 +211,9 @@ the ones a fresh fit produces, and otherwise needs `--model all`; a model
 calibrated under the earlier score map is refused with the instruction to
 retrain it.
 
-The service exposes twelve endpoints under `/api/v1`; the last column is the role
-each needs (see "Sign-in and roles"):
+The service exposes thirteen endpoints under `/api/v1`, plus `/healthz`, `/readyz` (see
+"Running it with containers") and the Prometheus `/metrics` (see "Monitoring") at the root;
+the last column is the role each needs (see "Sign-in and roles"):
 
 | Method | Path | Purpose | Role |
 |---|---|---|---|
@@ -326,8 +339,10 @@ then the local overlay, then `PRISM__` variables, then `PRISM__..._FILE` files; 
 `PRISM_DATABASE_URL` and the other single-underscore variables keep working. Nothing secret is
 in an image. `prism-serve` starts `api.processes` service processes; `/healthz` answers while the
 process runs (liveness) and `/readyz` once the models are loaded and the audit log answers
-(readiness, 503 otherwise). The images are built from this repository; the Python image is about
-3 GB, most of it PyTorch and SciPy.
+(readiness, 503 otherwise). An idle connection stays open `api.keep_alive_seconds` (75), longer
+than a client's or a load balancer's own idle limit, so no request is sent on a connection the
+service is closing. Size `api.processes` to memory as well as cores (see "Load test"). The images
+are built from this repository; the Python image is about 3 GB, most of it PyTorch and SciPy.
 
 ### Load test
 
@@ -336,8 +351,9 @@ process runs (liveness) and `/readyz` once the models are loaded and the audit l
 from the moment its request was due, so a service that falls behind shows its queueing instead of
 hiding it. The stages (`load` in `config.yaml`): a warm-up, reported and not judged; 250 a second
 for 10 minutes against the 100 ms p99 budget (about the national average of Indian card payments);
-750 a second for a minute, judged on nothing lost; then a ramp from 50 a second in steps of 50 until
-a step misses the budget, whose last good rate is the knee. A fixed pool of senders
+750 a second for a minute, judged on nothing lost; then a ramp from 50 a second in steps of 25, each
+held for a minute, until a step misses the budget; the knee lies between the last step that held and
+the first that missed. A fixed pool of senders
 (`load.senders`, split over `load.generator_processes` processes) carries the payments; when all
 are busy waiting for answers the next payment starts late, and that wait counts in its latency, so
 the run reports both the latency from the due time and the service's own time from the send, and
@@ -391,15 +407,21 @@ the worker and uvicorn; a database error is logged by its type, never with its S
 src/prism/
   config.py          config.yaml loader, local overlay, environment overrides
   tracks.py          the two tracks: columns, split rule, artifact directories
+  contract.py        Indian requests checked against the generator's contract
   data/              loading, schema validation, leakage-free split, encoder and scaler
   features/          velocity features from the card's earlier rows; limit ratios
   models/            three detectors behind one interface (base.py)
   training/          training entrypoint, the manifest, in-fold-only resampling
   evaluation/        PR-AUC metrics, threshold tuning, benchmark, latency, shortcut audit
   explain/           SHAP engine, measured-facts narrative, reference statistics
-  api/               FastAPI service and audit-log persistence
+  api/               FastAPI service, sign-in, audit-log persistence and migrations, /metrics
+  worker.py          finishes each audit row after the answer: challengers, explanation
+  logs.py            plain or JSON log lines
+  harness/           rolling-origin backtests over generator seeds and label regimes
+  live/              the live loop: stream, labels, retraining, promotion, drift
   reporting/         the Results sections, generated from the metric files
 simulator/           streaming replay client
+deploy/              secrets for compose, an end-to-end smoke check
 frontend/            React dashboard (Vite, React, TypeScript)
 generator/           the transaction generator: package, specifications, tests, scripts
 ```
@@ -470,7 +492,7 @@ A full demo needs three terminals, in this order:
 
 ```bash
 .venv/Scripts/python.exe -m uvicorn prism.api.main:app              # 1. service on :8000
-.venv/Scripts/python.exe simulator/stream.py --track india --rate 1.5   # 2. replay the demo export
+PRISM_SCORER_TOKEN=<scorer> .venv/Scripts/python.exe simulator/stream.py --track india --rate 1.5   # 2. replay the demo export
 cd frontend && npm run dev                                          # 3. dashboard on :5173
 ```
 
@@ -516,6 +538,10 @@ nothing is typed in.
   with the repository, and `tests/test_results_generator.py` fails when the
   README's Results section does not carry every number and table the generator
   prints from them, and skips rather than passes when they are missing.
+- **The fast path changes no score.** Each model's array path is tested
+  against its DataFrame path with `==` on real rows, category codes with gaps,
+  missing values and an unseen category (`tests/test_array_paths.py`,
+  `tests/test_india_serving.py`), and checked again on every load.
 - **Explanations say only what was measured.** No anonymised component is
   named; the amount counterfactual claims a range only when every lower amount
   was found to clear; the reference statistics and the nearest-case index are
