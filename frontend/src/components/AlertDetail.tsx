@@ -26,6 +26,14 @@ export function AlertDetail({ transaction }: Props) {
           <p className="drawer__narrative">{transaction.explanation.narrative}</p>
           <PrismSplit explanation={transaction.explanation} riskScore={transaction.risk_score} />
         </>
+      ) : transaction.completion === 'pending' ? (
+        <p className="drawer__note">
+          Explanation pending: a worker adds it shortly after the answer.
+        </p>
+      ) : transaction.completion === 'failed' ? (
+        <p className="drawer__note">
+          No explanation: {transaction.completion_error ?? 'the work after the answer failed'}
+        </p>
       ) : (
         <p className="drawer__note">
           No attribution stored. The service explains only flagged transactions,

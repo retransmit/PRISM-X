@@ -83,3 +83,15 @@ describe('LoginPage', () => {
     expect(onGuestAccess).toHaveBeenCalled()
   })
 })
+
+describe('LoginPage with the bank sign-in', () => {
+  it('shows only the bank sign-in button and starts the sign-in', async () => {
+    const start = vi.fn(async () => undefined)
+    const config = { mode: 'oidc' as const, demo_login: false, issuer: 'https://idp.test', client_id: 'prism', scopes: 'openid' }
+    render(<LoginPage onLogin={() => {}} onGuestAccess={() => {}} authConfig={config} startSignIn={start} />)
+    expect(screen.queryByText('Fraud Analyst')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Continue as Guest/i)).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: /Sign in with your bank's account/i }))
+    expect(start).toHaveBeenCalledWith(config)
+  })
+})

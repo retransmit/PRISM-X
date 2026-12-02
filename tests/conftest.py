@@ -17,6 +17,8 @@ import pytest
 
 from prism import tracks
 
+pytest_plugins = ["tests.pg", "tests.ulb_deployment"]
+
 AUTH_HEADER = [
     "transaction_id", "card_id", "pan_masked", "product_id", "cohort_id", "timestamp_utc",
     "tx_time_seconds", "mti", "stan", "rrn", "auth_code", "response_code", "auth_response_code",
@@ -137,6 +139,104 @@ def no_environment_overrides(monkeypatch):
     monkeypatch.delenv("PRISM_DATABASE_URL", raising=False)
     monkeypatch.delenv("PRISM_TRACK", raising=False)
     monkeypatch.delenv("PRISM_LIVE", raising=False)
+    monkeypatch.delenv("PRISM_WORKER_EMBEDDED", raising=False)
+    monkeypatch.delenv("PRISM_LOCAL_CONFIG", raising=False)
+    import os
+
+    for name in [n for n in os.environ if n.startswith("PRISM__")]:
+        monkeypatch.delenv(name, raising=False)
+    # prism-serve sets this for several processes; recorded first so it is removed after
+    # every test (a leftover would send /metrics to an empty multi-process directory).
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", "unset")
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR")
+
+
+@pytest.fixture(autouse=True)
+def no_prism_log_handler():
+    """A test that starts the service installs Prism's log handler on the root logger; it
+    is removed afterwards, so a later test's captured output holds only what it printed."""
+    import logging
+
+    yield
+    from prism import logs
+
+    root = logging.getLogger()
+    for handler in [h for h in root.handlers if getattr(h, logs.HANDLER_TAG, False)]:
+        root.removeHandler(handler)
+    root.setLevel(logging.WARNING)
+
+
+@pytest.fixture(autouse=True)
+def no_embedded_worker(monkeypatch):
+    """A test finishes rows when it chooses, with drain_all(), so no worker thread runs
+    beside it unless the test starts one."""
+    from prism import config
+
+    monkeypatch.setitem(config.load_config()["worker"], "embedded", False)
+
+
+class _Overrides(dict):
+    """The app's dependency overrides, keeping the trusted caller through a clear(): many
+    test fixtures clear the overrides when they finish, and a module's fixtures may call
+    the service before any test's own fixtures run."""
+
+    trusted = None
+    enabled = True
+
+    def clear(self) -> None:
+        super().clear()
+        self.restore()
+
+    def restore(self) -> None:
+        from prism.api import auth
+
+        if self.enabled and self.trusted is not None:
+            self[auth.current_principal] = self.trusted
+
+
+@pytest.fixture(scope="session", autouse=True)
+def trusted_caller():
+    """Tests that are not about sign-in call the service as a caller holding every role.
+    A request that carries an Authorization header is still checked for real, so the
+    tests of verdicts and labels exercise their tokens."""
+    from fastapi import Header
+
+    from prism.api import auth
+    from prism.api.main import app
+
+    def trusted(authorization: str | None = Header(default=None)) -> auth.Principal:
+        if authorization:
+            return auth.current_principal(authorization)
+        return auth.Principal("test", frozenset(auth.ROLES))
+
+    overrides = _Overrides(app.dependency_overrides)
+    overrides.trusted = trusted
+    app.dependency_overrides = overrides
+    overrides.restore()
+    yield overrides
+
+
+@pytest.fixture
+def real_auth(trusted_caller):
+    """Sign-in tests: no stand-in caller, every request checked as the service would."""
+    from prism.api import auth
+
+    trusted_caller.enabled = False
+    trusted_caller.pop(auth.current_principal, None)
+    yield
+    trusted_caller.enabled = True
+    trusted_caller.restore()
+
+
+def drain_all(engine=None) -> int:
+    """Finish every pending row, with ``engine`` or the engine the service tests
+    substitute for the serving one, as the worker would."""
+    from prism import worker
+    from prism.api.main import app, get_engine
+
+    if engine is None:
+        engine = app.dependency_overrides[get_engine]()
+    return worker.drain(worker.BundleEngines(engine.schema, preloaded={"offline": engine}))
 
 
 @pytest.fixture(autouse=True)

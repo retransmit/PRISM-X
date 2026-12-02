@@ -1,18 +1,36 @@
 # Copy to config.local.yaml (gitignored) and edit. Every key here overrides
-# the same key in config.yaml on this machine only. Two settings can also come
-# from the environment: PRISM_TRACK and PRISM_DATABASE_URL.
+# the same key in config.yaml on this machine only. Some settings can also come
+# from the environment: PRISM_TRACK, PRISM_DATABASE_URL and PRISM_WORKER_EMBEDDED;
+# PRISM_LOCAL_CONFIG names a different overlay file to read instead of this one.
 track: india
 api:
   database_url: sqlite:///prism_audit_india.db
-  # One long random string per role; the dashboard sends them as bearer
-  # tokens (VITE_ANALYST_TOKEN, VITE_CUSTOMER_TOKEN at build time, or the
-  # localStorage keys prism.credential.analyst and prism.credential.customer)
-  # when posting verdicts.
-  # The live loop's runner posts labels with the label_feed token (PRISM_LABEL_TOKEN).
+  # A deployment's shared log (psycopg 3 driver); run python -m prism.api.migrate first.
+  # database_url: postgresql+psycopg://prism:<password>@db:5432/prism
+  # migrate_on_start: false
+  # With auth.mode static (the default), one long random string per role; every
+  # endpoint but the health checks needs one. The dashboard sends the viewer,
+  # analyst and customer tokens (localStorage prism.credential.<role>, or
+  # VITE_<ROLE>_TOKEN at build time); the simulator and the live runner read
+  # PRISM_SCORER_TOKEN, PRISM_VIEWER_TOKEN and PRISM_LABEL_TOKEN.
   credentials:
-    analyst: replace-with-a-long-random-string
-    customer: replace-with-another-long-random-string
-    label_feed: replace-with-a-third-long-random-string
+    scorer: replace-with-a-long-random-string
+    viewer: replace-with-another-long-random-string
+    analyst: replace-with-a-third-long-random-string
+    customer: replace-with-a-fourth-long-random-string
+    label_feed: replace-with-a-fifth-long-random-string
   # A demo on a machine only you can reach: the login page's demo personas fetch the
   # analyst and customer tokens above. Leave it off anywhere real people sign in.
   # demo_login: true
+# worker:
+#   # Run python -m prism.worker processes instead of the thread inside the service.
+#   embedded: false
+# The bank's own sign-in instead of the static tokens above (see the README, "Sign-in and roles"):
+# auth:
+#   mode: oidc
+#   oidc:
+#     issuer: https://sso.bank.example/realms/fraud
+#     audience: prism-api
+#     client_id: prism-dashboard
+#     roles_claim: realm_access.roles
+#     role_map: {prism-analyst: analyst, prism-viewer: viewer, card-switch: scorer, chargebacks: label_feed}

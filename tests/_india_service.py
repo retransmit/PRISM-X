@@ -20,7 +20,10 @@ from prism.features.velocity import add_velocity_features
 from prism.models import build
 
 INDIA = tracks.INDIA
-CREDENTIALS = {"analyst": "analyst-secret", "customer": "customer-secret", "label_feed": "label-secret"}
+CREDENTIALS = {
+    "scorer": "scorer-secret", "viewer": "viewer-secret", "analyst": "analyst-secret",
+    "customer": "customer-secret", "label_feed": "label-secret",
+}
 
 
 def as_role(role: str) -> dict[str, str]:

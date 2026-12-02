@@ -118,8 +118,22 @@ evaluation:
 api:
   host: 127.0.0.1
   port: 8000
+  # Service processes prism-serve starts (each loads the models), and the proxies whose
+  # X-Forwarded-* headers it trusts (the dashboard's nginx in the compose file).
+  processes: 1
+  forwarded_allow_ips: "127.0.0.1"
   model_dir: models
   database_url: sqlite:///prism_audit.db
+  # Connections each process may hold to a Postgres log: a pool and its overflow. Across
+  # every service process and worker the sum must stay under the server's max_connections.
+  db_pool_size: 5
+  db_max_overflow: 5
+  # The service brings the audit log to the current schema when it starts. A deployment
+  # with several processes may set this false and run prism-migrate once instead.
+  migrate_on_start: true
+  # The Postgres advisory lock a migration holds, so processes starting together
+  # migrate once. Any number no other application on the database uses.
+  migration_lock_key: 727001
   # Model whose score drives the alert flag; the others are reported alongside.
   # auto serves the champion the manifest records (the best validation PR-AUC of the
   # last full training run); a model name pins the champion regardless of the evidence.
@@ -133,9 +147,12 @@ api:
   # is the credential a request arrived with, never the request body. Empty
   # means the role cannot post; a deployment sets them in config.local.yaml.
   credentials:
+    scorer: ""
+    viewer: ""
     analyst: ""
     customer: ""
     label_feed: ""
+    monitor: ""
   # The dashboard's demo login: when true, POST /api/v1/demo/session hands the analyst
   # and customer credentials above to anyone who can reach the service, so a demo signs
   # in with one click. For a demo on a machine only its presenter can reach; never on a
@@ -144,6 +161,94 @@ api:
   cors_origins:
     - http://localhost:5173
     - http://127.0.0.1:5173
+
+load:
+  # The load test (python -m prism.evaluation.load) against a running stack. Payments are
+  # sent at a fixed rate whatever the answers do; latency runs from each request's due time.
+  # 250 a second is about the national average of Indian card payments (RBI, July 2026: 605
+  # million credit and 102 million debit card payments, about 264 a second).
+  budget_ms: 100
+  # Sent first and reported, never judged: a fresh process pays one-off costs on its first payments.
+  warmup: {rate: 20, seconds: 30}
+  sustained: {rate: 250, seconds: 600}
+  burst: {rate: 750, seconds: 60}
+  # From start, up by step every step_seconds until a step misses the budget or loses an
+  # answer; the knee is the last rate that held.
+  ramp: {start: 50, step: 25, step_seconds: 60, max: 1500}
+  # Concurrent senders (and connections); a payment no sender is free for starts late,
+  # which is recorded and counted in its latency.
+  senders: 1000
+  # Sender processes the load is split across (one Python process cannot send it all), and
+  # the seconds each stage waits for them to start together (reading the export first).
+  generator_processes: 4
+  prime_seconds: 15
+  request_timeout_seconds: 30
+  # How long a stage's backlog may take to drain before the stage counts as losing rows.
+  drain_timeout_seconds: 900
+  # --quick: a short run of every stage to check a setup, never a measurement.
+  quick:
+    warmup: {rate: 10, seconds: 3}
+    sustained: {rate: 20, seconds: 5}
+    burst: {rate: 50, seconds: 2}
+    ramp: {start: 30, step: 30, step_seconds: 3, max: 90}
+
+logging:
+  # One JSON object per line (for a log pipeline) instead of plain lines; the compose file
+  # turns it on. The level applies to Prism's records and uvicorn's.
+  json: false
+  level: INFO
+
+metrics:
+  # /metrics in the Prometheus format, scraped on the service's own port (the dashboard does
+  # not forward it). Request latency buckets, in seconds, around the 100 ms p99 budget.
+  enabled: true
+  # The backlog figures are read from the audit log at most once per this many seconds.
+  cache_seconds: 5
+  latency_buckets_seconds: [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1.0, 2.5]
+
+auth:
+  # static: one token per role in api.credentials (development and the demo).
+  # oidc: JWTs from the bank's OpenID Connect provider, mapped to Prism's roles.
+  mode: static
+  oidc:
+    # The provider's issuer URL, exactly as its tokens carry it in "iss".
+    issuer: ""
+    # The audience Prism's tokens are issued for ("aud").
+    audience: ""
+    # The dashboard's client at the provider, and the scopes it asks for.
+    client_id: ""
+    scopes: openid profile
+    # Where the signing keys are published; empty reads it from the issuer's discovery document.
+    jwks_uri: ""
+    algorithms: [RS256, ES256]
+    # The claim holding the bank's roles or groups; a dotted path reads a nested one
+    # (realm_access.roles for Keycloak). role_map names the Prism role each value grants.
+    roles_claim: roles
+    role_map: {}
+    # Clock skew tolerated on expiry, and the least time between two key fetches
+    # (failed ones included).
+    leeway_seconds: 30
+    jwks_min_refresh_seconds: 60
+    # The longest a fetched key is trusted without a refetch, so a key the provider
+    # withdraws stops being accepted within this time.
+    jwks_max_age_seconds: 600
+
+worker:
+  # How long the HTTP latency run waits, after its last request, for its worker to
+  # finish every row the run logged before both are stopped.
+  drain_wait_seconds: 120
+  # The work after the answer (the challengers' scores and, for an alert, the
+  # explanation) is done by a worker from the audit log. Embedded runs it in a thread
+  # of the service, so one command still gives explained alerts; a deployment sets
+  # false (or PRISM_WORKER_EMBEDDED=0) and runs prism-worker processes instead.
+  embedded: true
+  # Rows leased per claim, and the wait between claims when the queue is empty.
+  batch_size: 16
+  poll_seconds: 0.2
+  # How long a lease holds a row; a worker that dies mid-row loses it after this.
+  lease_seconds: 30
+  # Attempts before a row is recorded as failed with its reason.
+  max_attempts: 3
 
 explain:
   # Fraction of training rows the normal range of each anonymised

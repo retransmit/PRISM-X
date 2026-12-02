@@ -85,6 +85,16 @@ describe('HomePage', () => {
     expect(onNavigateToSimulator).toHaveBeenCalled()
   })
 
+  it('quotes the open figures before sign-in and n/a for the rest', () => {
+    // Before sign-in only /health answers; metrics and stats need the viewer role.
+    page({ health })
+
+    expect(screen.getAllByText('Indian card track').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('3 serving').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('n/a').length).toBeGreaterThan(0)
+    expect(document.body.textContent).not.toMatch(/\d+\.\d+ ?ms/)
+  })
+
   it('makes no claim the project cannot back', () => {
     page({ health, metrics, stats })
 

@@ -58,10 +58,10 @@ def test_replay_attaches_a_card_id_from_the_pool(monkeypatch):
         async def __aexit__(self, *args):
             return False
 
-        async def get(self, url):
+        async def get(self, url, headers=None):
             return FakeResponse()
 
-        async def post(self, url, json):
+        async def post(self, url, json, headers=None):
             posted.append(json)
             return FakeResponse()
 
@@ -107,10 +107,10 @@ def test_transaction_ids_are_unique_across_runs(monkeypatch):
         async def __aexit__(self, *args):
             return False
 
-        async def get(self, url):
+        async def get(self, url, headers=None):
             return FakeResponse()
 
-        async def post(self, url, json):
+        async def post(self, url, json, headers=None):
             posted.append(json)
             return FakeResponse()
 
@@ -167,15 +167,16 @@ def test_alert_line_never_names_a_component(monkeypatch, capsys):
         async def __aexit__(self, *args):
             return False
 
-        async def get(self, url):
+        async def get(self, url, headers=None):
             return Alert()
 
-        async def post(self, url, json):
+        async def post(self, url, json, headers=None):
             return Explained() if url.endswith("/explain") else Alert()
 
     monkeypatch.setattr(stream.httpx, "AsyncClient", FakeClient)
     asyncio.run(
-        stream.run("http://test/api/v1/predict", rate=0.0, jitter=0.0, fraud_boost=0.0, limit=1, cards=3)
+        stream.run("http://test/api/v1/predict", rate=0.0, jitter=0.0, fraud_boost=0.0, limit=1, cards=3,
+                   analyst_token="a-token")
     )
     out = capsys.readouterr().out
     assert "drivers=Amount + 2 anonymised factors" in out

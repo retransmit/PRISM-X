@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { getHealth, getMetrics, getStats } from './api/client'
+import { getAuthConfig, getHealth, getMe, getMetrics, getStats, setUnauthorizedHandler } from './api/client'
+import type { AuthConfig, Me } from './api/types'
 import { boardFromHash, METRICS_MS, type Board } from './boards/board'
 import { AnalystBoard } from './boards/AnalystBoard'
 import { CustomerBoard } from './boards/CustomerBoard'
@@ -24,12 +25,26 @@ import {
   startDemoSession,
   type AuthUser,
 } from './lib/auth'
+import { finishSignIn, restoreSignIn, signOut } from './lib/oidc'
 import { HomePage } from './pages/HomePage'
 import { LoginPage } from './pages/LoginPage'
 import { Navbar } from './components/Navbar'
 import './styles/figma-ui.css'
 import './styles/aceternity-magic.css'
 import './app.css'
+
+/** The person the bank's provider signed in, as the dashboard shows them. */
+function userFromMe(me: Me): AuthUser {
+  const analyst = me.roles.includes('analyst')
+  const customer = me.roles.includes('customer')
+  return {
+    id: me.subject,
+    name: me.subject,
+    email: '',
+    role: analyst && customer ? 'admin' : customer ? 'customer' : 'analyst',
+    title: `Signed in (${me.roles.join(', ') || 'no roles'})`,
+  }
+}
 
 export default function App() {
   const [board, setBoard] = useState<Board>(() => boardFromHash(window.location.hash))
@@ -56,6 +71,55 @@ export default function App() {
     }
     return getStoredUser()
   })
+
+  const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null)
+
+  // How this service signs people in; with the bank's provider, finish a sign-in it has
+  // just redirected back from, or pick up one kept in this tab, then ask who it is.
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      let settings: AuthConfig
+      try {
+        settings = await getAuthConfig()
+      } catch {
+        return
+      }
+      if (cancelled || settings.mode !== 'oidc') return
+      setAuthConfig(settings)
+      try {
+        const signedIn = (await finishSignIn(settings)) || (await restoreSignIn(settings))
+        if (!signedIn || cancelled) return
+        const me = await getMe()
+        if (!cancelled) setCurrentUser(userFromMe(me))
+      } catch {
+        // The provider or the service refused; the sign-in page stays.
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // A refused credential: with the bank's sign-in the session has ended, so the person
+  // signs in again; with static tokens the service's reason is shown.
+  useEffect(() => {
+    let lastShown = 0
+    setUnauthorizedHandler((detail) => {
+      // Before anyone signs in the boards' reads are refused by design; say nothing.
+      if (currentUser === null) return
+      if (authConfig?.mode === 'oidc') {
+        setCurrentUser(null)
+        window.location.hash = 'login'
+        setBoard('login')
+      }
+      if (Date.now() - lastShown > 10_000) {
+        lastShown = Date.now()
+        showToast(detail ?? 'The service refused the credential.')
+      }
+    })
+    return () => setUnauthorizedHandler(null)
+  }, [authConfig, currentUser])
 
   useEffect(() => {
     const onHash = () => setBoard(boardFromHash(window.location.hash))
@@ -90,6 +154,7 @@ export default function App() {
   }
 
   const handleLogout = () => {
+    if (authConfig?.mode === 'oidc') void signOut()
     clearStoredUser()
     setCurrentUser(null)
     select('login')
@@ -109,7 +174,14 @@ export default function App() {
     setStoredUser(guestUser)
     setCurrentUser(guestUser)
     select('home')
-    showToast('Signed in as Guest: the boards are readable, verdicts are not recorded')
+    // The guest reads with the viewer token the demo login hands out, when it is on.
+    void startDemoSession('guest').then((notice) => {
+      showToast(
+        notice
+          ? `Signed in as Guest. ${notice}`
+          : 'Signed in as Guest: the boards are readable, verdicts are not recorded',
+      )
+    })
   }
 
   const handleLaunchSimulator = (intentCommand?: string) => {
@@ -246,7 +318,7 @@ export default function App() {
 
         {/* Page Routing */}
         {board === 'login' && (
-          <LoginPage onLogin={handleLogin} onGuestAccess={handleGuestAccess} />
+          <LoginPage onLogin={handleLogin} onGuestAccess={handleGuestAccess} authConfig={authConfig} />
         )}
 
         {board === 'overall' && (

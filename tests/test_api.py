@@ -18,13 +18,10 @@ from prism import config  # noqa: E402
 from prism.api import db  # noqa: E402
 from prism.api.inference import InferenceEngine  # noqa: E402
 from prism.api.main import app, get_engine, get_engine_optional  # noqa: E402
-from prism.explain import artifacts
-from prism.data.preprocess import prepare_splits, save_scaler  # noqa: E402
-from prism.evaluation.threshold import tune_threshold  # noqa: E402
 from prism.models import build  # noqa: E402
 
-PCA_COLUMNS = [f"V{i}" for i in range(1, 29)]
-FEATURES = ["Time", *PCA_COLUMNS, "Amount"]
+from tests.conftest import drain_all  # noqa: E402
+from tests.ulb_deployment import FEATURES, PCA_COLUMNS  # noqa: E402,F401
 
 CREDENTIALS = {"analyst": "analyst-secret", "customer": "customer-secret"}
 
@@ -38,61 +35,6 @@ def verdict_credentials(monkeypatch):
     monkeypatch.setitem(config.load_config()["api"], "credentials", dict(CREDENTIALS))
     # The deployment here records no manifest, so there is no champion for auto to serve.
     monkeypatch.setitem(config.load_config()["api"], "primary_model", "xgboost")
-
-
-@pytest.fixture(scope="module")
-def trained(tmp_path_factory):
-    """Train and persist XGBoost + Isolation Forest; return (dir, normal, fraud)."""
-    rng = np.random.default_rng(21)
-    n, n_fraud = 6_000, 60
-
-    frame = pd.DataFrame(
-        {
-            **{c: rng.normal(size=n) for c in PCA_COLUMNS},
-            "Time": rng.uniform(0, 172_800, size=n),
-            "Amount": rng.gamma(2.0, 50.0, size=n),
-        }
-    )
-    labels = np.zeros(n, dtype=int)
-    labels[rng.choice(n, size=n_fraud, replace=False)] = 1
-    frame["Class"] = labels
-
-    mask = frame["Class"] == 1
-    for column in PCA_COLUMNS[:6]:
-        frame.loc[mask, column] += rng.normal(7.0, 1.0, size=n_fraud)
-    frame.loc[mask, "Amount"] *= 6.0
-    frame = frame[["Time", *PCA_COLUMNS, "Amount", "Class"]]
-
-    splits = prepare_splits(frame)
-    model_dir = tmp_path_factory.mktemp("models")
-
-    thresholds = {}
-    for name in ("isolation_forest", "xgboost"):
-        model = build(name, **({"n_estimators": 60} if name == "xgboost" else {}))
-        model.fit(splits.X_train, splits.y_train)
-        model.save(model_dir)
-        thresholds[name] = tune_threshold(splits.y_val, model.risk_score(splits.X_val))
-
-    save_scaler(splits.scaler, model_dir / "scaler.joblib")
-    (model_dir / "thresholds.json").write_text(json.dumps(thresholds), encoding="utf-8")
-    reference, cases = artifacts.build(frame, splits)
-    artifacts.save(reference, cases, model_dir)
-
-    # Raw, unscaled rows; the service applies the scaler itself.
-    raw_test = frame.loc[splits.X_test.index]
-    fraud_row = raw_test[raw_test["Class"] == 1].iloc[0]
-    normal_row = raw_test[raw_test["Class"] == 0].iloc[0]
-
-    def payload(row, txn_id):
-        body = {name: float(row[name]) for name in FEATURES}
-        body["transaction_id"] = txn_id
-        return body
-
-    return (
-        model_dir,
-        payload(normal_row, "txn-normal"),
-        payload(fraud_row, "txn-fraud"),
-    )
 
 
 @pytest.fixture(autouse=True)
@@ -128,6 +70,7 @@ def test_predict_answers_with_the_champion_and_the_log_gets_every_model(client, 
     assert [s["model_name"] for s in body["scores"]] == ["xgboost"]
     assert 0.0 <= body["risk_score"] <= 1.0
     assert body["latency_ms"] > 0
+    drain_all()
     row = client.get("/api/v1/transactions?limit=1").json()[0]
     assert {s["model_name"] for s in row["scores"]} == {"isolation_forest", "xgboost"}
     assert row["latency_ms"] == body["latency_ms"]
@@ -137,6 +80,7 @@ def test_a_flagged_transaction_is_explained_on_its_audit_row(client, trained):
     _, _, fraud_payload = trained
     body = client.post("/api/v1/predict", json=fraud_payload).json()
     assert body["flagged"] and body["explanation"] is None, "the answer does not wait for the explanation"
+    drain_all()
     row = client.get("/api/v1/transactions?flagged=true").json()[0]
     assert row["explanation"]["model_name"] == "xgboost"
     assert row["explanation"]["top_features"] and row["explanation"]["narrative"]
@@ -148,6 +92,7 @@ def test_explanation_reads_as_plain_english_with_measured_facts(client, trained)
     pydantic would strip it silently otherwise."""
     _, _, fraud_payload = trained
     client.post("/api/v1/predict", json=fraud_payload)
+    drain_all()
     explanation = client.get("/api/v1/transactions?flagged=true").json()[0]["explanation"]
 
     facts = explanation["facts"]
@@ -220,6 +165,7 @@ def test_metrics_counts_what_was_processed(client, trained):
 def test_audit_log_persists_the_explanation(client, trained):
     _, _, fraud_payload = trained
     client.post("/api/v1/predict", json=fraud_payload)
+    drain_all()
 
     rows = client.get("/api/v1/transactions?limit=10").json()
     flagged = [r for r in rows if r["flagged"]]
@@ -238,7 +184,9 @@ def test_service_returns_503_when_no_models_are_loaded(trained, tmp_path, monkey
     empty = tmp_path / "no_models"
     empty.mkdir()
     monkeypatch.setitem(config.load_config()["api"], "model_dir", str(empty))
-    app.dependency_overrides.clear()
+    # Only the engine stand-ins go; the trusted caller stays, so the request reaches the engine check.
+    app.dependency_overrides.pop(get_engine, None)
+    app.dependency_overrides.pop(get_engine_optional, None)
 
     with TestClient(app) as bare_client:
         response = bare_client.post("/api/v1/predict", json=normal_payload)
@@ -343,16 +291,17 @@ def test_decision_rejects_an_unknown_verdict(client, trained):
     assert bad_verdict.status_code == 422
 
 
-def test_a_verdict_without_a_credential_is_401(client, trained):
+def test_a_verdict_without_a_credential_is_401(client, trained, real_auth, every_token):
     _, _, fraud_payload = trained
-    client.post("/api/v1/predict", json=fraud_payload)
+    client.post("/api/v1/predict", json=fraud_payload, headers=bearer("scorer"))
     body = {"transaction_id": "txn-fraud", "verdict": "fraud"}
     anonymous = client.post("/api/v1/decisions", json=body)
     wrong = client.post("/api/v1/decisions", json=body, headers={"Authorization": "Bearer nope"})
     basic = client.post("/api/v1/decisions", json=body, headers={"Authorization": "Basic abc"})
     empty = client.post("/api/v1/decisions", json=body, headers={"Authorization": "Bearer "})
     assert anonymous.status_code == wrong.status_code == basic.status_code == empty.status_code == 401
-    assert client.get("/api/v1/transactions?flagged=true").json()[0]["decisions"] == {"analyst": None, "customer": None}
+    rows = client.get("/api/v1/transactions?flagged=true", headers=bearer("viewer")).json()
+    assert rows[0]["decisions"] == {"analyst": None, "customer": None}
 
 
 def test_the_credential_decides_the_actor_not_the_body(client, trained):
@@ -517,8 +466,10 @@ def test_a_failing_completion_does_not_lose_the_audit_row(client, trained, monke
     monkeypatch.setattr(engine, "explain", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("explainer down")))
     body = client.post("/api/v1/predict", json=fraud_payload).json()
     assert body["flagged"]
+    drain_all()
     row = client.get("/api/v1/transactions?flagged=true").json()[0]
     assert row["transaction_id"] == "txn-fraud" and row["explanation"] is None
+    assert row["completion"] == "failed" and "explainer down" in row["completion_error"]
     assert {s["model_name"] for s in row["scores"]} == {"isolation_forest", "xgboost"}
 
 
@@ -560,8 +511,10 @@ def test_a_failing_challenger_keeps_the_explanation(client, trained, monkeypatch
     monkeypatch.setattr(engine, "score_challengers", lambda frame: (_ for _ in ()).throw(RuntimeError("challenger down")))
     body = client.post("/api/v1/predict", json=fraud_payload).json()
     assert body["flagged"]
+    drain_all()
     row = client.get("/api/v1/transactions?flagged=true").json()[0]
     assert row["explanation"] is not None and row["explanation"]["narrative"]
+    assert row["completion"] == "failed" and "challenger down" in row["completion_error"]
     assert [s["model_name"] for s in row["scores"]] == ["xgboost"]
 
 
@@ -589,7 +542,10 @@ def test_health_explains_why_no_models_are_served(client, monkeypatch):
     assert "autoencoder" in body["detail"]
 
 
-def test_demo_sessions_are_refused_unless_the_deployment_turns_them_on(client):
+def test_demo_sessions_are_refused_unless_the_deployment_turns_them_on(client, monkeypatch):
+    # Pinned rather than read from the defaults: a machine's config.local.yaml may turn
+    # the demo on for a walkthrough.
+    monkeypatch.setitem(config.load_config()["api"], "demo_login", False)
     response = client.post("/api/v1/demo/session", json={"role": "analyst"})
     assert response.status_code == 404
     assert "api.demo_login" in response.json()["detail"]
@@ -614,3 +570,356 @@ def test_a_demo_session_never_hands_out_placeholder_or_shared_credentials(client
     missing = client.post("/api/v1/demo/session", json={"role": "analyst"})
     assert shared.status_code == 503 and "same" in shared.json()["detail"]
     assert missing.status_code == 503 and "config.local.yaml" in missing.json()["detail"]
+
+
+def test_predict_leaves_the_row_pending_for_the_worker(client, trained):
+    _, _, fraud_payload = trained
+    assert client.post("/api/v1/predict", json=fraud_payload).json()["flagged"]
+
+    row = client.get("/api/v1/transactions?limit=1").json()[0]
+    assert row["completion"] == "pending" and row["explanation"] is None
+
+    assert drain_all() == 1
+    row = client.get("/api/v1/transactions?limit=1").json()[0]
+    assert row["completion"] == "done" and row["explanation"] is not None
+    assert row["completion_error"] is None
+
+
+def test_stats_reports_the_backlog(client, trained):
+    _, normal_payload, fraud_payload = trained
+    client.post("/api/v1/predict", json=normal_payload)
+    client.post("/api/v1/predict", json=fraud_payload)
+    assert client.get("/api/v1/stats").json()["completion"]["pending"] == 2
+
+    drain_all()
+    completion = client.get("/api/v1/stats").json()["completion"]
+    assert completion["pending"] == 0 and completion["failed"] == 0
+    assert completion["answer_to_done_p99_seconds"] is not None
+
+
+def test_failed_rows_are_listed_for_an_operator(client, trained):
+    _, normal_payload, fraud_payload = trained
+    client.post("/api/v1/predict", json=normal_payload)
+    client.post("/api/v1/predict", json=fraud_payload)
+    db.finish_row("txn-fraud", [], None, error="bundle gone")
+
+    failed = client.get("/api/v1/transactions?completion=failed").json()
+    assert [r["transaction_id"] for r in failed] == ["txn-fraud"]
+    assert failed[0]["completion_error"] == "bundle gone"
+
+
+def test_an_unreachable_audit_log_is_a_503_not_an_answer(client, trained, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    _, normal_payload, _ = trained
+
+    def unreachable(**kwargs):
+        raise OperationalError("INSERT", {}, Exception("connection refused"))
+
+    monkeypatch.setattr(db, "log_transaction", unreachable)
+    response = client.post("/api/v1/predict", json=normal_payload)
+    assert response.status_code == 503
+    assert "audit log" in response.json()["detail"]
+
+
+def test_the_embedded_worker_completes_rows_on_its_own(trained, monkeypatch):
+    import time
+
+    from prism.api import main
+
+    model_dir, _, fraud_payload = trained
+    engine = InferenceEngine(model_dir).load()
+    monkeypatch.setitem(config.load_config()["worker"], "embedded", True)
+    monkeypatch.setitem(config.load_config()["worker"], "poll_seconds", 0.05)
+    monkeypatch.setattr(main, "_load_serving_engine", lambda: engine)
+    with TestClient(app) as embedded:
+        embedded.post("/api/v1/predict", json=fraud_payload)
+        deadline = time.monotonic() + 5.0
+        row = embedded.get("/api/v1/transactions?limit=1").json()[0]
+        while row["completion"] != "done" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            row = embedded.get("/api/v1/transactions?limit=1").json()[0]
+    assert row["completion"] == "done" and row["explanation"] is not None
+
+
+def test_the_row_records_the_bundle_and_the_models_that_scored_it(client, trained):
+    _, normal_payload, _ = trained
+    engine = app.dependency_overrides[get_engine]()
+    engine.bundle_id = "b9"
+    client.post("/api/v1/predict", json=normal_payload)
+
+    row = db.find_transaction("txn-normal")
+    assert row.bundle_id == "b9"
+    assert row.model_fingerprint == engine.fingerprint
+
+
+def test_a_database_that_cannot_be_read_is_a_503_too(client, trained, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    _, normal_payload, _ = trained
+
+    def unreachable(*args, **kwargs):
+        raise OperationalError("SELECT", {}, Exception("connection refused"))
+
+    # The first read of /predict: is this id already answered?
+    monkeypatch.setattr(db, "find_transaction", unreachable)
+    response = client.post("/api/v1/predict", json=normal_payload)
+    assert response.status_code == 503
+    assert "audit log" in response.json()["detail"]
+
+
+def test_a_time_from_a_server_in_another_zone_is_reported_in_utc():
+    from datetime import datetime, timedelta, timezone
+
+    from prism.api.main import _iso_utc
+
+    india = timezone(timedelta(hours=5, minutes=30))
+    assert _iso_utc(datetime(2026, 11, 30, 11, 30, tzinfo=india)) == "2026-11-30T06:00:00+00:00"
+
+
+ALL_TOKENS = {
+    "scorer": "scorer-secret", "viewer": "viewer-secret", "analyst": "analyst-secret",
+    "customer": "customer-secret", "label_feed": "label-secret",
+}
+
+
+def bearer(role: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {ALL_TOKENS[role]}"}
+
+
+@pytest.fixture
+def every_token(monkeypatch):
+    monkeypatch.setitem(config.load_config()["api"], "credentials", dict(ALL_TOKENS))
+
+
+def test_every_endpoint_but_health_needs_a_credential(client, trained, real_auth, every_token):
+    _, normal_payload, _ = trained
+    calls = [
+        ("post", "/api/v1/predict", normal_payload), ("post", "/api/v1/explain", normal_payload),
+        ("get", "/api/v1/metrics", None), ("get", "/api/v1/stats", None), ("get", "/api/v1/transactions", None),
+        ("post", "/api/v1/decisions", {"transaction_id": "x", "verdict": "fraud"}),
+        ("post", "/api/v1/labels", {}), ("get", "/api/v1/auth/me", None),
+    ]
+    for method, path, body in calls:
+        response = client.request(method, path, json=body)
+        assert response.status_code == 401, (path, response.status_code)
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+    assert client.get("/api/v1/health").status_code == 200
+    assert client.get("/api/v1/auth/config").status_code == 200
+
+
+def test_the_cardholder_channel_cannot_read_the_boards(client, real_auth, every_token):
+    response = client.get("/api/v1/transactions", headers=bearer("customer"))
+    assert response.status_code == 403
+    assert "viewer" in response.json()["detail"]
+    assert "transaction_id" not in response.text
+
+
+def test_the_scorer_cannot_post_a_verdict_and_the_viewer_cannot_score(client, trained, real_auth, every_token):
+    _, normal_payload, _ = trained
+    assert client.post("/api/v1/predict", json=normal_payload, headers=bearer("viewer")).status_code == 403
+    assert client.post("/api/v1/predict", json=normal_payload, headers=bearer("scorer")).status_code == 200
+    verdict = {"transaction_id": "txn-normal", "verdict": "fraud"}
+    assert client.post("/api/v1/decisions", json=verdict, headers=bearer("scorer")).status_code == 403
+
+
+def test_the_analyst_reads_the_boards(client, real_auth, every_token):
+    assert client.get("/api/v1/stats", headers=bearer("analyst")).status_code == 200
+
+
+def test_a_verdict_records_who_gave_it(client, trained, real_auth, every_token):
+    _, normal_payload, _ = trained
+    client.post("/api/v1/predict", json=normal_payload, headers=bearer("scorer"))
+    body = client.post(
+        "/api/v1/decisions", json={"transaction_id": "txn-normal", "verdict": "fraud"}, headers=bearer("analyst")
+    ).json()
+    assert body["actor"] == "analyst" and body["actor_subject"] == "static:analyst"
+    stored = db.latest_decisions(["txn-normal"])["txn-normal"]["analyst"]
+    assert stored.actor_subject == "static:analyst"
+
+
+def test_auth_config_and_me(client, real_auth, every_token, monkeypatch):
+    monkeypatch.setitem(config.load_config()["api"], "demo_login", False)
+    assert client.get("/api/v1/auth/config").json() == {
+        "mode": "static", "demo_login": False, "issuer": None, "client_id": None, "scopes": None,
+    }
+    assert client.get("/api/v1/auth/me", headers=bearer("analyst")).json() == {
+        "subject": "static:analyst", "roles": ["analyst", "viewer"],
+    }
+
+
+def test_a_guest_demo_session_reads_only(client, real_auth, every_token, monkeypatch):
+    monkeypatch.setitem(config.load_config()["api"], "demo_login", True)
+    guest = client.post("/api/v1/demo/session", json={"role": "guest"}).json()
+    assert guest["credentials"] == {"viewer": ALL_TOKENS["viewer"]}
+    customer = client.post("/api/v1/demo/session", json={"role": "customer"}).json()
+    assert customer["credentials"] == {"customer": ALL_TOKENS["customer"], "viewer": ALL_TOKENS["viewer"]}
+
+
+def test_demo_login_with_oidc_stops_the_service(trained, monkeypatch):
+    monkeypatch.setitem(config.load_config()["api"], "demo_login", True)
+    monkeypatch.setitem(config.load_config()["auth"], "mode", "oidc")
+    with pytest.raises(RuntimeError, match="demo_login"):
+        with TestClient(app):
+            pass
+
+
+def test_healthz_answers_while_the_process_runs(client, real_auth):
+    assert client.get("/healthz").json() == {"status": "alive"}
+
+
+def test_readyz_is_ready_with_models_and_a_database(client, real_auth):
+    response = client.get("/readyz")
+    assert response.status_code == 200 and response.json()["status"] == "ready"
+
+
+def test_readyz_is_503_when_the_database_is_down_and_healthz_stays_200(client, real_auth, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    def down():
+        raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+
+    monkeypatch.setattr(db, "ping", down)
+    response = client.get("/readyz")
+    assert response.status_code == 503 and "audit log" in response.json()["detail"]
+    assert client.get("/healthz").status_code == 200
+
+
+def test_readyz_is_503_without_models(client, real_auth):
+    app.dependency_overrides[get_engine_optional] = lambda: None
+    response = client.get("/readyz")
+    assert response.status_code == 503 and "models" in response.json()["detail"]
+
+
+def test_mean_latency_comes_from_the_audit_log(client, trained):
+    _, normal_payload, fraud_payload = trained
+    client.post("/api/v1/predict", json=normal_payload)
+    client.post("/api/v1/predict", json=fraud_payload)
+    rows = client.get("/api/v1/transactions?limit=10").json()
+    expected = sum(r["latency_ms"] for r in rows) / len(rows)
+    assert client.get("/api/v1/metrics").json()["mean_latency_ms"] == pytest.approx(expected)
+
+
+def _metric(body: str, name: str, **labels: str) -> float | None:
+    """The value of one sample in a Prometheus text body, or None."""
+    for line in body.splitlines():
+        if not line.startswith(name) or line.startswith("#"):
+            continue
+        head, _, value = line.rpartition(" ")
+        if head.split("{", 1)[0] != name:
+            continue
+        if all(f'{key}="{val}"' in head for key, val in labels.items()):
+            return float(value)
+    return None
+
+
+def _grew(before: str, after: str, name: str, **labels: str) -> float:
+    """How much a counter grew between two scrapes (counters are process-wide)."""
+    return (_metric(after, name, **labels) or 0.0) - (_metric(before, name, **labels) or 0.0)
+
+
+def test_metrics_count_requests_by_route_never_by_id(client, trained):
+    _, normal_payload, fraud_payload = trained
+    before = client.get("/metrics").text
+    client.post("/api/v1/predict", json=normal_payload)
+    client.post("/api/v1/predict", json=fraud_payload)
+    client.get("/api/v1/transactions?card_id=CARD_000123")
+    client.get("/api/v1/no-such-thing/txn-secret-1")
+    body = client.get("/metrics").text
+    assert _grew(before, body, "prism_http_requests_total", method="POST", route="/api/v1/predict", status="200") == 2.0
+    assert _grew(before, body, "prism_http_requests_total", route="/api/v1/transactions", status="200") == 1.0
+    assert _grew(before, body, "prism_http_requests_total", route="unmatched", status="404") == 1.0
+    assert _grew(before, body, "prism_http_request_duration_seconds_count", route="/api/v1/predict") == 2.0
+    for leaked in ("CARD_000123", "txn-secret-1", "txn-normal", "txn-fraud"):
+        assert leaked not in body
+
+
+def test_predictions_are_counted_by_model_and_flag(client, trained):
+    _, normal_payload, fraud_payload = trained
+    before = client.get("/metrics").text
+    client.post("/api/v1/predict", json=normal_payload)
+    client.post("/api/v1/predict", json=fraud_payload)
+    body = client.get("/metrics").text
+    assert _grew(before, body, "prism_predictions_total", model="xgboost", flagged="true") == 1.0
+    assert _grew(before, body, "prism_predictions_total", model="xgboost", flagged="false") == 1.0
+
+
+@pytest.fixture
+def uncached_backlog(monkeypatch):
+    from prism.api import telemetry
+
+    monkeypatch.setattr(telemetry, "_backlog_cache", {})
+    monkeypatch.setitem(config.load_config()["metrics"], "cache_seconds", 0)
+
+
+def test_metrics_report_the_backlog_and_the_serving_bundle(client, trained, uncached_backlog):
+    _, _, fraud_payload = trained
+    client.post("/api/v1/predict", json=fraud_payload)
+    body = client.get("/metrics").text
+    assert _metric(body, "prism_completion_rows", state="pending") == 1.0
+    assert _metric(body, "prism_audit_log_up") == 1.0
+    assert _metric(body, "prism_serving_info", bundle_id="offline", primary_model="xgboost") == 1.0
+    drain_all()
+    after = client.get("/metrics").text
+    assert _metric(after, "prism_completion_rows", state="done") == 1.0
+    assert _metric(after, "prism_completion_rows", state="pending") == 0.0
+
+
+def test_metrics_answer_when_the_audit_log_is_down(client, monkeypatch, uncached_backlog):
+    from sqlalchemy.exc import OperationalError
+
+    def down(*args, **kwargs):
+        raise OperationalError("SELECT", {}, Exception("connection refused"))
+
+    monkeypatch.setattr(db, "completion_summary", down)
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert _metric(response.text, "prism_audit_log_up") == 0.0
+
+
+def test_metrics_carry_no_cardholder_data(client, trained):
+    _, normal_payload, _ = trained
+    client.post("/api/v1/predict", json={**normal_payload, "card_id": "CARD_777", "merchant": "Acme Store"})
+    body = client.get("/metrics").text
+    for leaked in ("CARD_777", "Acme Store", str(normal_payload["Amount"])):
+        assert leaked not in body
+
+
+def test_metrics_can_be_turned_off(client, monkeypatch):
+    monkeypatch.setitem(config.load_config()["metrics"], "enabled", False)
+    assert client.get("/metrics").status_code == 404
+
+
+def test_metrics_need_the_monitor_role(client, real_auth, every_token, monkeypatch):
+    tokens = {**ALL_TOKENS, "monitor": "monitor-secret"}
+    monkeypatch.setitem(config.load_config()["api"], "credentials", tokens)
+    assert client.get("/metrics").status_code == 401
+    assert client.get("/metrics", headers=bearer("viewer")).status_code == 403
+    assert client.get("/metrics", headers={"Authorization": "Bearer monitor-secret"}).status_code == 200
+    # The monitor reads metrics and nothing else.
+    assert client.get("/api/v1/transactions", headers={"Authorization": "Bearer monitor-secret"}).status_code == 403
+
+
+def test_an_unknown_method_is_counted_as_other(client):
+    client.request("PROPFIND", "/api/v1/health")
+    body = client.get("/metrics").text
+    assert 'method="PROPFIND"' not in body
+    assert _metric(body, "prism_http_requests_total", method="other") is not None
+
+
+def test_the_backlog_is_read_at_most_once_per_cache_window(client, monkeypatch):
+    from prism.api import telemetry
+
+    calls = {"n": 0}
+    real = db.completion_summary
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(db, "completion_summary", counting)
+    monkeypatch.setattr(telemetry, "_backlog_cache", {})
+    monkeypatch.setitem(config.load_config()["metrics"], "cache_seconds", 60)
+    for _ in range(3):
+        client.get("/metrics")
+    assert calls["n"] == 1, "scrapes within the cache window must not query the audit log again"

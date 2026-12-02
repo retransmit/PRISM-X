@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import time
 
-from fastapi import BackgroundTasks, FastAPI
+import os
+
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 app = FastAPI()
@@ -25,6 +27,9 @@ def health() -> dict:
 
 
 @app.post("/api/v1/predict")
-def predict(body: Row, background: BackgroundTasks) -> dict:
+def predict(body: Row, background: BackgroundTasks, authorization: str | None = Header(default=None)) -> dict:
+    required = os.environ.get("PRISM_FAKE_REQUIRED_TOKEN")
+    if required and authorization != f"Bearer {required}":
+        raise HTTPException(status_code=401, detail="no scorer token")
     background.add_task(_linger, body.i)
     return {"flagged": body.i % 2 == 0}

@@ -77,7 +77,7 @@ def _fresh(tmp_path):
 def _log(txn, card, t, amount, mcc, channel):
     db.log_transaction(
         transaction_id=txn, features={"x": 1.0}, primary_model="xgboost", risk_score=0.1, flagged=False,
-        latency_ms=1.0, scores=[], explanation=None,
+        latency_ms=1.0, scores=[],
         context={"card_id": card, "merchant": None, "channel": None, "currency": "INR"},
         amount=amount, time_feature=t, mcc=mcc, channel_type=channel,
     )
@@ -154,7 +154,7 @@ def test_a_relative_sqlite_url_is_resolved_against_the_project_root(tmp_path, mo
     assert (tmp_path / "relative_audit.db").exists()
     assert not (elsewhere / "relative_audit.db").exists()
     assert db.resolve_database_url("sqlite:///:memory:") == "sqlite:///:memory:"
-    assert db.resolve_database_url("postgresql://u:p@host/prism") == "postgresql://u:p@host/prism"
+    assert db.resolve_database_url("postgresql+psycopg://u:p@host/prism") == "postgresql+psycopg://u:p@host/prism"
     absolute = f"sqlite:///{(tmp_path / 'abs.db').as_posix()}"
     assert db.resolve_database_url(absolute) == absolute
 
@@ -213,3 +213,23 @@ def test_an_old_log_backfills_the_channel_type_from_the_display_channel(tmp_path
         )
     db.init_db(f"sqlite:///{path.as_posix()}")
     assert db.recent(limit=1)[0].channel_type == "CNP_WEB"
+
+
+@pytest.mark.parametrize("given", ["postgresql://u:p@db:5432/prism", "postgres://u:p@db:5432/prism"])
+def test_a_plain_postgres_url_uses_the_installed_driver(given):
+    # SQLAlchemy reads a bare postgresql:// as psycopg2, which is not installed.
+    assert db.resolve_database_url(given) == "postgresql+psycopg://u:p@db:5432/prism"
+    assert db.resolve_database_url("postgresql+psycopg://u:p@db/prism") == "postgresql+psycopg://u:p@db/prism"
+
+
+def test_a_postgres_log_uses_the_configured_pool(postgres_url, monkeypatch):
+    from prism import config
+
+    monkeypatch.setitem(config.load_config()["api"], "db_pool_size", 3)
+    monkeypatch.setitem(config.load_config()["api"], "db_max_overflow", 2)
+    engine = db.init_db(postgres_url)
+    try:
+        assert engine.pool.size() == 3
+        assert engine.pool._max_overflow == 2
+    finally:
+        db.dispose()

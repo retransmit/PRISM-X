@@ -51,12 +51,13 @@ ARTIFACTS: dict[str, dict[str, str]] = {
         "harness/scenario.md": "python -m prism.harness.run",
         "live/run.json": "python -m prism.live.run",
         "live/events.json": "python -m prism.live.run",
+        "load.json": "python -m prism.evaluation.load --base <dashboard> --secrets secrets --processes N --workers M",
     },
 }
 
 # The harness and the live loop are runs of their own: a track renders without either
 # and says so, but a directory with a file missing is refused like any other partial run.
-OPTIONAL_PREFIXES = ("harness/", "live/")
+OPTIONAL_PREFIXES = ("harness/", "live/", "load.")
 
 TITLES = {
     "ulb": "ULB track (real data)",
@@ -451,7 +452,7 @@ def _http_paragraph(reports: dict[str, Any]) -> str:
         )
         if not report["within_budget"]:
             failing.append(label)
-    budget = next(iter(reports.values()))["budget_ms"]
+    budget = next(reports[key]["budget_ms"] for key in ("unflagged", "flagged") if key in reports)
     if failing:
         verdict = (
             f"the service exceeds the budget ({' and '.join(failing)}): the work done after the answer "
@@ -459,10 +460,19 @@ def _http_paragraph(reports: dict[str, Any]) -> str:
         )
     else:
         verdict = "the service is within the budget"
+    worker = reports.get("worker")
+    beside = ""
+    if worker:
+        beside = (
+            f" While it answered, a worker in a process of its own finished all {worker['done']} rows the run "
+            f"logged ({worker['pending']} left pending, {worker['failed']} failed)."
+            if worker.get("pending") == 0
+            else f" Its worker left {worker['pending']} of the run's rows pending when the run ended."
+        )
     return (
         f"**HTTP latency** (`latency_http.json`), the round trip a caller sees against the service running in "
         f"its own process, every test fraud plus a random sample in time order, {'; '.join(parts)}; against the "
-        f"{budget:.0f} ms budget, judged on p99, {verdict}."
+        f"{budget:.0f} ms budget, judged on p99, {verdict}.{beside}"
     )
 
 
@@ -620,6 +630,111 @@ def _stream_day(event: dict[str, Any]) -> str:
     return str(int(event["stream_day"])) if event.get("stream_day") is not None else "n/a"
 
 
+def _ms(value: Any) -> str:
+    """A latency for the README: milliseconds, or seconds once it reaches ten of them."""
+    if value is None:
+        return "n/a"
+    value = float(value)
+    return f"{value / 1000:.1f} s" if value >= 10_000 else f"{value:.2f} ms"
+
+
+def _load_paragraphs(schema: tracks.TrackSchema, artifacts: dict[str, Any]) -> list[str]:
+    """The load test, every figure from load.json: the hardware and the stack it ran on,
+    the sustained rate against the p99 budget, the burst against loss, and the knee."""
+    if "load.json" not in ARTIFACTS[schema.name]:
+        return []
+    if "load" not in artifacts:
+        return [
+            "**Load**: the load test has not run for this track; `python -m prism.evaluation.load` against a "
+            f"running stack writes `reports/metrics/{schema.name}/load.json` and this section is rendered from it."
+        ]
+    run = artifacts["load"]
+    if run.get("quick"):
+        return ["**Load**: `load.json` holds a `--quick` setup check, not a measurement; run the full load test."]
+    hw, stack, budget = run["hardware"], run["stack"], float(run["budget_ms"])
+    vm = hw.get("docker_vm") or {}
+    if hw.get("measured_in"):
+        where = (
+            f"{hw['cpu']}, as seen inside {hw['measured_in']}: {hw['logical_cores']} logical cores, "
+            f"{hw['memory_bytes'] / 2**30:.1f} GiB"
+        )
+    else:
+        where = f"{hw['cpu']}, {hw['logical_cores']} logical cores, {hw['memory_bytes'] / 2**30:.1f} GiB"
+    where += f" (Docker VM: {vm['cpus']} CPUs, {vm['memory_bytes'] / 2**30:.1f} GiB)" if vm else ""
+    where += f"; the host: {hw['host']}" if hw.get("host") else ""
+    timeout = run.get("request_timeout_seconds")
+    senders = run.get("senders")
+
+    def lost_text(settle: dict[str, Any]) -> str:
+        if settle.get("check") == "by id":
+            if settle["nothing_lost"]:
+                return (
+                    "every answered payment has its row (checked by id"
+                    + (f"; {settle['unanswered_recorded']:,} unanswered ones were recorded too"
+                       if settle.get("unanswered_recorded") else "")
+                    + ")"
+                )
+            return (
+                f"NOT all accounted for ({settle['answered_missing']:,} answered payments without a row, "
+                f"{settle['pending_after_drain']:,} pending, {settle['failed_rows']:,} failed)"
+            )
+        if settle["nothing_lost"]:
+            return "nothing lost"
+        return (
+            f"NOT all accounted for ({settle['audit_rows_added']:,} rows for {settle['answered']:,} answers, "
+            f"{settle['pending_after_drain']:,} pending, {settle['failed_rows']:,} failed)"
+        )
+
+    def stage(s: dict[str, Any]) -> str:
+        settle = s["settle"]
+        unanswered = s["sent"] - s["answered"]
+        text = f"{s['rate']:.0f} a second for {s['seconds']:.0f} s: {s['answered']:,} of {s['sent']:,} answered"
+        if unanswered and timeout is not None:
+            text += f" ({unanswered:,} got no answer within the {float(timeout):.0f} s timeout)"
+        if s.get("completed_per_second") is not None and not s.get("within_budget"):
+            text += f", the service carried {s['completed_per_second']:.1f} a second"
+        text += f"; from the due time p50 {_ms(s['p50_ms'])}, p95 {_ms(s['p95_ms'])}, **p99 {_ms(s['p99_ms'])}**"
+        if s.get("service_p99_ms") is not None:
+            text += f", service time from the send p99 {_ms(s['service_p99_ms'])}"
+        lag = s.get("send_lag_p99_ms")
+        if lag is not None and senders and lag > budget:
+            text += (
+                f"; the rest is the payment waiting for one of {int(senders):,} senders, all busy "
+                f"(send lag p99 {_ms(lag)})"
+            )
+        if s["errors"]:
+            text += ", errors: " + ", ".join(f"{count:,} {kind}" for kind, count in sorted(s["errors"].items()))
+        return text + f"; the backlog drained in {settle['drain_seconds']:.0f} s, {lost_text(settle)}"
+
+    knee = run["knee"]
+    ramp = run["ramp"]
+    if knee["held"] is None:
+        knee_text = f"the first ramp step ({ramp[0]['rate']:.0f} a second) already missed the budget" if ramp else "no ramp ran"
+    elif knee["first_failed"] is None:
+        knee_text = f"every ramp step held, up to {knee['held']:.0f} a second (the knee is above it)"
+    else:
+        knee_text = f"held at {knee['held']:.0f} a second and missed at {knee['first_failed']:.0f}"
+        if len(ramp) > 1:
+            knee_text += (
+                f" (steps of {ramp[1]['rate'] - ramp[0]['rate']:.0f}, {ramp[0]['seconds']:.0f} s each, "
+                "so the knee lies between them)"
+            )
+    verdict = run["verdict"]
+    return [
+        f"**Load** (`load.json`), measured on {where}, {stack['service_processes']} service processes and "
+        f"{stack['workers']} workers, {stack['database']}, the load sent from {stack['load_generator']}; "
+        f"payments sent on schedule whatever the answers, latency from each request's due time, against the "
+        f"{budget:.0f} ms p99 budget. Sustained, {stage(run['sustained'])}: "
+        + ("within the budget." if verdict["sustained_within_budget"] else "**not within the budget**.")
+        + f" Burst, {stage(run['burst'])}. Ramp: {knee_text}."
+        + (
+            f" A warm-up of {run['warmup']['rate']:.0f} a second for {run['warmup']['seconds']:.0f} s came first, "
+            f"reported and not judged (p99 {_ms(run['warmup']['p99_ms'])})."
+            if run.get("warmup") else ""
+        )
+    ]
+
+
 def _live_paragraphs(schema: tracks.TrackSchema, artifacts: dict[str, Any]) -> list[str]:
     """The live loop, every figure from its run log: the stream and the bank, the labels the
     bank learned, each retrain with its verdict, the served champion per window against the
@@ -769,6 +884,9 @@ def render_results(schema: tracks.TrackSchema, artifacts: dict[str, Any]) -> str
     live = _live_paragraphs(schema, artifacts)
     if live:
         lines += [*live, ""]
+    load = _load_paragraphs(schema, artifacts)
+    if load:
+        lines += [*load, ""]
     demo = _demo_paragraph(artifacts["exports"]) if "exports" in artifacts else None
     if demo:
         lines += [demo, ""]

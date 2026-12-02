@@ -1,6 +1,7 @@
 """The runner: a generated stream through the service, with the runner playing the bank.
 
-    PRISM_LABEL_TOKEN=<label_feed token> python -m prism.live.run --endpoint http://127.0.0.1:8000
+    PRISM_SCORER_TOKEN=... PRISM_VIEWER_TOKEN=... PRISM_LABEL_TOKEN=... \
+        python -m prism.live.run --endpoint http://127.0.0.1:8000
 
 The service it drives runs with the live switch on (PRISM_LIVE=1).
 
@@ -63,6 +64,11 @@ def check_schedule(s: dict) -> None:
             f"live.first_retrain_day {first} leaves no training window: the label lag, the backtest and the "
             f"validation windows take the first {needed:g} days, so the first retrain must come after day {needed:g}"
         )
+
+
+def _bearer(token: str) -> dict[str, str]:
+    """The Authorization header of a role's token, or none when it is not set."""
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 def _call(client, method: str, path: str, **kwargs) -> tuple[int, dict]:
@@ -190,6 +196,8 @@ def run(
     retrain_fn: Callable[[float], dict],
     out: Path,
     limit: int = 0,
+    scorer_token: str = "",
+    viewer_token: str = "",
 ) -> dict:
     """Play the stream through ``client`` (an httpx-style client on the service's base URL)
     and write the run log to ``out`` after every stream day. Returns the totals."""
@@ -208,7 +216,9 @@ def run(
     status, health = _call(client, "get", f"{API}/health")
     if status != 200 or health.get("track") != schema.name or health.get("status") != "ready":
         raise RuntimeError(f"The service is not ready on the Indian track: {health}")
-    status, stats = _call(client, "get", f"{API}/stats")
+    as_viewer = _bearer(viewer_token)
+    as_scorer = _bearer(scorer_token)
+    status, stats = _call(client, "get", f"{API}/stats", headers=as_viewer)
     if status != 200:
         raise RuntimeError(f"The service's stats could not be read: {stats.get('detail')}")
     if int(stats.get("processed", 0)) > 0:
@@ -228,7 +238,7 @@ def run(
         k_daily=int(s["supervision"]["k_daily"]), alert_threshold=QUEUE_THRESHOLD, seed=int(s["supervision"]["seed"])
     )
     feed = LabelFeed()
-    auth = {"Authorization": f"Bearer {label_token}"}
+    auth = _bearer(label_token)
 
     next_retrain = origin + float(s["first_retrain_day"]) * DAY
     every = float(s["retrain_every_days"]) * DAY
@@ -302,7 +312,7 @@ def run(
             # by the boundary have been posted before the job reads the log. Drift is read
             # first, while the bundle that scored the window is still the one serving.
             release(next_retrain)
-            status, body = _call(client, "get", f"{API}/drift")
+            status, body = _call(client, "get", f"{API}/drift", headers=as_viewer)
             drift.append({"as_of": next_retrain, "status": status, "bundle_id": bundle_id, **(
                 body if status == 200 else {"detail": body.get("detail")}
             )})
@@ -345,7 +355,7 @@ def run(
             current_day = day
         entry = day_entry(day)
         truth = int(row[target])
-        status, result = _call(client, "post", f"{API}/predict", json=india_payload(row))
+        status, result = _call(client, "post", f"{API}/predict", json=india_payload(row), headers=as_scorer)
         if status != 200:
             failed += 1
             entry["failed"] += 1
@@ -396,16 +406,20 @@ def main() -> None:
     parser.add_argument("--database-url", default=None, help="the service's audit log (default: live.database_url)")
     parser.add_argument("--out", default=None, help="the run log (default: reports/metrics/india/live/run.json)")
     args = parser.parse_args()
-    token = os.environ.get("PRISM_LABEL_TOKEN", "")
-    if not token:
-        raise SystemExit("Set PRISM_LABEL_TOKEN to the service's api.credentials.label_feed token.")
+    # The runner plays three of the bank's machines: the authorisation switch (scorer),
+    # its own dashboard reads (viewer) and the label feed.
+    tokens = {name: os.environ.get(name, "") for name in ("PRISM_SCORER_TOKEN", "PRISM_VIEWER_TOKEN", "PRISM_LABEL_TOKEN")}
+    missing = [name for name, value in tokens.items() if not value]
+    if missing:
+        raise SystemExit(f"Set {', '.join(missing)}: the scorer, viewer and label_feed tokens the service accepts.")
     tracks.set_active(tracks.INDIA.name)
     s = dict(config.get("live"))
     stem = Path(args.stem) if args.stem else config.get_path("live.stem")
     out = Path(args.out) if args.out else tracks.INDIA.metrics_dir / "live" / "run.json"
     with httpx.Client(base_url=args.endpoint, timeout=60.0) as client:
         totals = run(
-            client, stem, s, label_token=token,
+            client, stem, s, label_token=tokens["PRISM_LABEL_TOKEN"],
+            scorer_token=tokens["PRISM_SCORER_TOKEN"], viewer_token=tokens["PRISM_VIEWER_TOKEN"],
             retrain_fn=subprocess_retrain(args.database_url or str(config.get("live.database_url")), stream_origin(stem)),
             out=out, limit=args.limit,
         )

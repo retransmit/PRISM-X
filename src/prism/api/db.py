@@ -13,6 +13,7 @@ SQLite by default so the project runs with no external services; point
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from sqlalchemy import (
     event,
     func,
     inspect,
+    or_,
     text,
 )
 from sqlalchemy.exc import IntegrityError
@@ -85,6 +87,18 @@ class TransactionLog(Base):
     # The model bundle that scored the row ("offline" for models/<track>/), so a decision
     # can be traced to its model and score drift compares like with like.
     bundle_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # The work after the answer (the challengers' scores and, for an alert, the
+    # explanation) as a queue on the row: pending until a worker finishes it, failed
+    # with the reason when its attempts run out. Rows from before the queue are done.
+    completion: Mapped[str] = mapped_column(String(8), default="done", server_default="done")
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # A worker's lease on the row; once it passes, another worker may take the row.
+    claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completion_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # A digest of the models that scored the row (their manifest), so the work after the
+    # answer is never done with models that have since replaced them.
+    model_fingerprint: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
 
 # Column name -> DDL type, for logs created before the context columns existed.
@@ -183,6 +197,9 @@ class Decision(Base):
     verdict: Mapped[str] = mapped_column(String(16))
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # The subject of the credential the verdict arrived with ("static:analyst", or the
+    # signed-in person's subject at the bank's identity provider).
+    actor_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
 # Who taught the bank a label, strongest first (live-loop plan, Decision 7): a chargeback
@@ -216,7 +233,12 @@ _SessionFactory: sessionmaker[Session] | None = None
 
 def resolve_database_url(url: str) -> str:
     """A relative SQLite path is taken from the project root, not the working
-    directory, so a service started from elsewhere opens the same log."""
+    directory, so a service started from elsewhere opens the same log. A plain
+    postgresql:// URL names the installed psycopg 3 driver (SQLAlchemy would
+    otherwise reach for psycopg2)."""
+    for plain in ("postgresql://", "postgres://"):
+        if url.startswith(plain):
+            return "postgresql+psycopg://" + url[len(plain):]
     prefix = "sqlite:///"
     if not url.startswith(prefix):
         return url
@@ -227,12 +249,24 @@ def resolve_database_url(url: str) -> str:
 
 
 def init_db(database_url: str | None = None):
-    """Create the engine and tables. Idempotent, safe to call on every start."""
+    """Open the audit log, migrating it to the current schema first when
+    ``api.migrate_on_start`` is set (a deployment runs ``prism-migrate`` instead).
+    Idempotent, safe to call on every start."""
     global _engine, _SessionFactory
     url = resolve_database_url(database_url or config.get("api.database_url"))
 
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-    _engine = create_engine(url, future=True, connect_args=connect_args)
+    if url.startswith("sqlite"):
+        _engine = create_engine(url, future=True, connect_args={"check_same_thread": False})
+    else:
+        # Every service process and worker keeps its own pool; their sum must stay under the
+        # database's connection limit (api.db_pool_size + api.db_max_overflow per process).
+        _engine = create_engine(
+            url,
+            future=True,
+            pool_size=int(config.get("api.db_pool_size")),
+            max_overflow=int(config.get("api.db_max_overflow")),
+            pool_pre_ping=True,
+        )
     if url.startswith("sqlite"):
         @event.listens_for(_engine, "connect")
         def _set_sqlite_pragma(dbapi_conn, conn_record):
@@ -241,9 +275,10 @@ def init_db(database_url: str | None = None):
             cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.execute("PRAGMA busy_timeout=5000")
             cursor.close()
-    Base.metadata.create_all(_engine)
-    _ensure_columns(_engine)
-    _ensure_unique_ids(_engine)
+    if config.get("api.migrate_on_start"):
+        from prism.api import migrate
+
+        migrate.upgrade(url)
     _SessionFactory = sessionmaker(bind=_engine, expire_on_commit=False)
     return _engine
 
@@ -284,7 +319,6 @@ def log_transaction(
     flagged: bool,
     latency_ms: float,
     scores: list[dict[str, Any]],
-    explanation: dict[str, Any] | None,
     context: dict[str, str | None] | None = None,
     amount: float | None = None,
     time_feature: float | None = None,
@@ -294,9 +328,12 @@ def log_transaction(
     channel_type: str | None = None,
     request: dict[str, Any] | None = None,
     bundle_id: str | None = None,
+    model_fingerprint: str | None = None,
 ) -> None:
-    """Record one scored transaction. ``amount`` and ``time_feature`` are the
-    track's own values when given; the ULB column names remain the fallback."""
+    """Record one scored transaction, pending the work that follows the answer (the
+    challengers' scores and, for an alert, the explanation), which a worker does.
+    ``amount`` and ``time_feature`` are the track's own values when given; the ULB
+    column names remain the fallback."""
     given = context or {}
     with get_session() as session:
         session.add(
@@ -312,7 +349,9 @@ def log_transaction(
                 flagged=flagged,
                 latency_ms=latency_ms,
                 scores_json=json.dumps(scores),
-                explanation_json=json.dumps(explanation) if explanation else None,
+                explanation_json=None,
+                completion="pending",
+                attempts=0,
                 card_id=given.get("card_id"),
                 merchant=given.get("merchant"),
                 channel=given.get("channel"),
@@ -322,6 +361,7 @@ def log_transaction(
                 request_hash=request_hash,
                 request_json=json.dumps(request) if request is not None else None,
                 bundle_id=bundle_id,
+                model_fingerprint=model_fingerprint,
             )
         )
         try:
@@ -416,20 +456,202 @@ def complete_transaction(
         row.scores_json = json.dumps(scores)
         row.explanation_json = json.dumps(explanation) if explanation else None
         row.latency_ms = float(latency_ms)
+        row.completion = "done"
+        row.completed_at = datetime.now(timezone.utc)
         session.commit()
 
 
+@dataclass(frozen=True)
+class PendingRow:
+    """A row a worker has leased: what it needs to finish the work after the answer."""
+
+    transaction_id: str
+    bundle_id: str
+    primary_model: str
+    flagged: bool
+    request: dict[str, Any]
+    scores: list[dict[str, Any]]
+    attempts: int
+    model_fingerprint: str | None = None
+
+
+def _utc(moment: datetime) -> datetime:
+    """SQLite hands back naive datetimes; every stored time is UTC."""
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+
+
+def claim_pending(
+    limit: int, lease_seconds: float, now: datetime | None = None, max_attempts: int | None = None
+) -> list[PendingRow]:
+    """Lease up to ``limit`` pending rows, oldest first, whose lease is free or has run
+    out. A lease is not an attempt: ``start_attempt`` counts one when work on the row
+    begins. A claimable row whose work was already started ``max_attempts`` times and
+    never finished (its worker died or hung each time) is closed as failed instead of
+    being leased again. On Postgres rows another worker holds are skipped, so workers
+    can run side by side; SQLite runs one worker."""
+    moment = now or datetime.now(timezone.utc)
+    cap = int(max_attempts if max_attempts is not None else config.get("worker.max_attempts"))
+    with get_session() as session:
+        query = (
+            session.query(TransactionLog)
+            .filter(
+                TransactionLog.completion == "pending",
+                or_(TransactionLog.claimed_until.is_(None), TransactionLog.claimed_until < moment),
+            )
+            .order_by(TransactionLog.id)
+            .limit(limit)
+        )
+        if session.get_bind().dialect.name == "postgresql":
+            query = query.with_for_update(skip_locked=True)
+        rows = query.all()
+        until = moment + timedelta(seconds=float(lease_seconds))
+        leased = []
+        for row in rows:
+            if (row.attempts or 0) >= cap:
+                row.completion = "failed"
+                row.completed_at = moment
+                row.claimed_until = None
+                row.completion_error = (
+                    f"The work after the answer was started {row.attempts} times and never finished: "
+                    f"the worker stopped or hung each time. Last error: {row.completion_error or 'none recorded'}"
+                )
+                continue
+            row.claimed_until = until
+            leased.append(PendingRow(
+                transaction_id=row.transaction_id,
+                bundle_id=row.bundle_id or "offline",
+                primary_model=row.primary_model,
+                flagged=bool(row.flagged),
+                request=json.loads(row.request_json) if row.request_json else {},
+                scores=json.loads(row.scores_json),
+                attempts=row.attempts or 0,
+                model_fingerprint=row.model_fingerprint,
+            ))
+        session.commit()
+        return leased
+
+
+def start_attempt(transaction_id: str) -> int:
+    """Count an attempt at a leased row as work on it begins; return the count."""
+    with get_session() as session:
+        row = session.query(TransactionLog).filter(TransactionLog.transaction_id == transaction_id).first()
+        if row is None:
+            return 0
+        row.attempts = (row.attempts or 0) + 1
+        session.commit()
+        return int(row.attempts)
+
+
+def finish_row(
+    transaction_id: str,
+    scores: list[dict[str, Any]],
+    explanation: dict[str, Any] | None,
+    error: str | None = None,
+    completed_at: datetime | None = None,
+) -> bool:
+    """Store the work after the answer and close the row: done, or failed with the
+    reason. Applies only while the row is pending, so finishing twice is harmless.
+    Returns whether this call closed it."""
+    with get_session() as session:
+        changed = (
+            session.query(TransactionLog)
+            .filter(TransactionLog.transaction_id == transaction_id, TransactionLog.completion == "pending")
+            .update(
+                {
+                    TransactionLog.scores_json: json.dumps(scores),
+                    TransactionLog.explanation_json: json.dumps(explanation) if explanation else None,
+                    TransactionLog.completion: "failed" if error else "done",
+                    TransactionLog.completion_error: error,
+                    TransactionLog.completed_at: completed_at or datetime.now(timezone.utc),
+                    TransactionLog.claimed_until: None,
+                },
+                synchronize_session=False,
+            )
+        )
+        session.commit()
+        return changed == 1
+
+
+def release_row(transaction_id: str, error: str) -> None:
+    """Give a pending row back for another attempt, keeping why this one failed."""
+    with get_session() as session:
+        (
+            session.query(TransactionLog)
+            .filter(TransactionLog.transaction_id == transaction_id, TransactionLog.completion == "pending")
+            .update(
+                {TransactionLog.claimed_until: None, TransactionLog.completion_error: error},
+                synchronize_session=False,
+            )
+        )
+        session.commit()
+
+
+def completion_summary(now: datetime | None = None) -> dict[str, Any]:
+    """The backlog after the answer: pending and failed rows, how long the oldest
+    pending row has waited, and the p99 time from answer to finished over the most
+    recent ``api.stats_window`` finished rows."""
+    moment = now or datetime.now(timezone.utc)
+    window = int(config.get("api.stats_window"))
+    with get_session() as session:
+        pending = session.query(TransactionLog).filter(TransactionLog.completion == "pending").count()
+        done = session.query(TransactionLog).filter(TransactionLog.completion == "done").count()
+        failed = session.query(TransactionLog).filter(TransactionLog.completion == "failed").count()
+        oldest = (
+            session.query(func.min(TransactionLog.received_at))
+            .filter(TransactionLog.completion == "pending")
+            .scalar()
+        )
+        finished = (
+            session.query(TransactionLog.received_at, TransactionLog.completed_at)
+            .filter(TransactionLog.completion == "done", TransactionLog.completed_at.is_not(None))
+            .order_by(TransactionLog.id.desc())
+            .limit(window)
+            .all()
+        )
+    waits = [(_utc(done) - _utc(received)).total_seconds() for received, done in finished]
+    return {
+        "pending": pending,
+        "done": done,
+        "failed": failed,
+        "oldest_pending_seconds": (moment - _utc(oldest)).total_seconds() if oldest is not None else None,
+        "answer_to_done_p99_seconds": float(np.percentile(waits, 99)) if waits else None,
+    }
+
+
 def recent(
-    limit: int = 50, flagged: bool | None = None, card_id: str | None = None
+    limit: int = 50,
+    flagged: bool | None = None,
+    card_id: str | None = None,
+    completion: str | None = None,
 ) -> list[TransactionLog]:
-    """Newest rows first. `flagged` is a three-way switch: None means both."""
+    """Newest rows first. `flagged` is a three-way switch: None means both;
+    `completion` keeps rows in that state (failed ones, for an operator)."""
     with get_session() as session:
         query = session.query(TransactionLog)
+        if completion is not None:
+            query = query.filter(TransactionLog.completion == completion)
         if flagged is not None:
             query = query.filter(TransactionLog.flagged.is_(flagged))
         if card_id is not None:
             query = query.filter(TransactionLog.card_id == card_id)
         return list(query.order_by(TransactionLog.id.desc()).limit(limit).all())
+
+
+def ping() -> None:
+    """Raise unless the audit log answers a trivial query."""
+    with get_session() as session:
+        session.execute(text("SELECT 1"))
+
+
+def mean_latency(window: int) -> float:
+    """The mean answer latency of the most recent ``window`` rows, 0.0 for an empty log;
+    from the log, so every service process reports the same figure."""
+    with get_session() as session:
+        recent = (
+            session.query(TransactionLog.latency_ms).order_by(TransactionLog.id.desc()).limit(window).subquery()
+        )
+        value = session.query(func.avg(recent.c.latency_ms)).scalar()
+    return float(value) if value is not None else 0.0
 
 
 def counts() -> tuple[int, int]:
@@ -443,9 +665,17 @@ def counts() -> tuple[int, int]:
 
 
 def record_decision(
-    *, transaction_id: str, actor: str, verdict: str, note: str | None
+    *,
+    transaction_id: str,
+    actor: str,
+    verdict: str,
+    note: str | None,
+    label_known_at: float,
+    actor_subject: str | None = None,
 ) -> Decision | None:
-    """Append a decision. Returns None when the transaction was never scored."""
+    """Append a decision and the label it teaches, in one commit: a verdict is a label
+    the bank now knows from ``label_known_at`` (the stream clock). Returns None when the
+    transaction was never scored."""
     with get_session() as session:
         known = (
             session.query(TransactionLog.id)
@@ -460,8 +690,16 @@ def record_decision(
             verdict=verdict,
             note=note,
             decided_at=datetime.now(timezone.utc),
+            actor_subject=actor_subject,
         )
         session.add(decision)
+        session.add(Label(
+            transaction_id=transaction_id,
+            label=1 if verdict == "fraud" else 0,
+            source=actor,
+            known_at=float(label_known_at),
+            recorded_at=decision.decided_at,
+        ))
         session.commit()
         session.refresh(decision)
         return decision

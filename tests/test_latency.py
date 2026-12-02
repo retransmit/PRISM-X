@@ -176,3 +176,77 @@ def test_http_measurement_can_drive_a_separate_server_process():
     )
     assert reports["flagged"].n == 3 and reports["unflagged"].n == 3
     assert reports["flagged"].p99_ms < 150.0
+
+
+def test_the_http_run_starts_a_separate_worker_and_stops_it(tmp_path):
+    """The service is measured as it is deployed: answering only, with the work after
+    the answer done by a worker process of its own."""
+    import time
+
+    beat = tmp_path / "worker.beat"
+    measure_http_latency(
+        None, [{"i": i} for i in range(6)], app_spec="tests._fake_service:app", worker_spec="tests._fake_worker",
+        env={"PRISM_FAKE_WORKER_FILE": str(beat)}, budget_ms=100.0, warmup=1, port=8797,
+    )
+    assert beat.exists(), "the worker process was never started"
+    last = beat.read_text(encoding="utf-8")
+    time.sleep(0.3)
+    assert beat.read_text(encoding="utf-8") == last, "the worker process is still running"
+
+
+def test_the_hook_runs_while_the_worker_still_runs(tmp_path):
+    import time
+
+    beat = tmp_path / "worker.beat"
+    seen: list[bool] = []
+
+    def hook() -> None:
+        # The worker writes a beat every 50 ms; under a loaded machine allow it 3 s.
+        first = beat.read_text(encoding="utf-8")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and beat.read_text(encoding="utf-8") == first:
+            time.sleep(0.05)
+        seen.append(beat.read_text(encoding="utf-8") != first)
+
+    measure_http_latency(
+        None, [{"i": i} for i in range(4)], app_spec="tests._fake_service:app", worker_spec="tests._fake_worker",
+        env={"PRISM_FAKE_WORKER_FILE": str(beat)}, budget_ms=100.0, warmup=1, port=8796, before_stop=hook,
+    )
+    assert seen == [True], "the hook must run before the worker is stopped"
+
+
+def test_waiting_for_the_worker_returns_once_nothing_is_pending(tmp_path):
+    import threading
+
+    from prism.api import db
+    from prism.evaluation.latency import wait_for_drain
+
+    db.init_db(f"sqlite:///{(tmp_path / 'drain.db').as_posix()}")
+    try:
+        db.log_transaction(
+            transaction_id="txn-1", features={"Amount": 1.0, "Time": 1.0}, primary_model="xgboost",
+            risk_score=0.1, flagged=False, latency_ms=1.0, scores=[],
+        )
+        assert wait_for_drain(timeout_s=0.3)["pending"] == 1, "a run whose worker never finished says so"
+
+        threading.Timer(0.2, lambda: db.finish_row("txn-1", [], None)).start()
+        summary = wait_for_drain(timeout_s=5.0)
+        assert summary["pending"] == 0 and summary["failed"] == 0
+    finally:
+        db.dispose()
+
+
+def test_the_http_run_sends_its_headers():
+    import httpx
+
+    env = {"PRISM_FAKE_REQUIRED_TOKEN": "s-token"}
+    reports = measure_http_latency(
+        None, [{"i": i} for i in range(4)], app_spec="tests._fake_service:app", env=env, budget_ms=100.0,
+        warmup=1, port=8795, headers={"Authorization": "Bearer s-token"},
+    )
+    assert reports["flagged"].n == 2
+    with pytest.raises(httpx.HTTPStatusError):
+        measure_http_latency(
+            None, [{"i": i} for i in range(2)], app_spec="tests._fake_service:app", env=env, budget_ms=100.0,
+            warmup=0, port=8794,
+        )

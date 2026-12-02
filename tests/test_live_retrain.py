@@ -49,7 +49,7 @@ def fill_log(url: str, frame, *, labelled: bool) -> None:
     for _, row in frame.iterrows():
         db.log_transaction(
             transaction_id=str(row["transaction_id"]), features={}, primary_model="xgboost", risk_score=0.0,
-            flagged=False, latency_ms=0.0, scores=[], explanation=None, amount=float(row["amount"]),
+            flagged=False, latency_ms=0.0, scores=[], amount=float(row["amount"]),
             time_feature=float(row["tx_time_seconds"]), request=payload_from(row),
         )
         if labelled and int(row["is_fraud"]) == 1:

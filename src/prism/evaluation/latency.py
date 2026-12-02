@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Protocol, Sequence
 
 import numpy as np
@@ -117,11 +118,14 @@ def measure_http_latency(
     payloads: Sequence[dict],
     *,
     app_spec: str | None = None,
+    worker_spec: str | None = None,
     env: dict[str, str] | None = None,
     budget_ms: float = 100.0,
     warmup: int = 10,
     host: str = "127.0.0.1",
     port: int = 8765,
+    before_stop: "Callable[[], None] | None" = None,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, LatencyReport]:
     """Round-trip time of POST /api/v1/predict against a uvicorn server on the
     loopback interface, split by the answer's ``flagged``.
@@ -131,7 +135,12 @@ def measure_http_latency(
     ``env`` added to its environment, which is how the published figure is
     taken: a caller's clock against a service that does its own work. The
     clock stops when the answer arrives, so whatever the service does after
-    answering is outside it. Payloads are sent in the order given, so a
+    answering is outside it. ``worker_spec`` (a module run with ``python -m``) is
+    started beside a server process with the same environment and stopped with it,
+    so the service is measured as deployed: answering, with the work after the
+    answer done by a worker of its own. ``before_stop`` runs after the last
+    request while both processes still run (the caller waits there for the
+    worker to finish what the run logged). Payloads are sent in the order given, so a
     time-ordered sample builds the card history the velocity features read.
     """
     import os
@@ -144,6 +153,7 @@ def measure_http_latency(
     base = f"http://{host}:{port}"
     timings: dict[str, list[float]] = {"unflagged": [], "flagged": []}
     process = None
+    worker = None
     thread = None
     server = None
     if app_spec is not None:
@@ -151,6 +161,8 @@ def measure_http_latency(
             [sys.executable, "-m", "uvicorn", app_spec, "--host", host, "--port", str(port), "--log-level", "warning"],
             env={**os.environ, **(env or {})},
         )
+        if worker_spec is not None:
+            worker = subprocess.Popen([sys.executable, "-m", worker_spec], env={**os.environ, **(env or {})})
     else:
         import uvicorn
 
@@ -158,7 +170,7 @@ def measure_http_latency(
         thread = threading.Thread(target=server.run, daemon=True)
         thread.start()
     try:
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=10.0, headers=headers or {}) as client:
             for _ in range(1200):
                 if process is not None and process.poll() is not None:
                     raise RuntimeError(f"the service process exited with {process.returncode} before answering")
@@ -178,17 +190,35 @@ def measure_http_latency(
                 elapsed = (time.perf_counter() - started) * 1000.0
                 response.raise_for_status()
                 timings["flagged" if response.json()["flagged"] else "unflagged"].append(elapsed)
+        if before_stop is not None:
+            before_stop()
     finally:
-        if process is not None:
-            process.terminate()
-            try:
-                process.wait(timeout=15.0)
-            except subprocess.TimeoutExpired:
-                process.kill()
+        for child in (process, worker):
+            if child is not None:
+                child.terminate()
+                try:
+                    child.wait(timeout=15.0)
+                except subprocess.TimeoutExpired:
+                    child.kill()
         if server is not None and thread is not None:
             server.should_exit = True
             thread.join(timeout=10.0)
     return {name: _report(samples, budget_ms) for name, samples in timings.items() if samples}
+
+
+def wait_for_drain(timeout_s: float) -> dict:
+    """The worker's backlog on the open audit log, once nothing is pending or after
+    ``timeout_s``: what a run records to show its worker finished the rows."""
+    from prism import config
+    from prism.api import db
+
+    poll = float(config.get("worker.poll_seconds"))
+    deadline = time.monotonic() + timeout_s
+    summary = db.completion_summary()
+    while summary["pending"] > 0 and time.monotonic() < deadline:
+        time.sleep(poll)
+        summary = db.completion_summary()
+    return summary
 
 
 def main() -> None:
@@ -255,21 +285,68 @@ def main() -> None:
         scratch = metrics_dir / "latency_http.db"
         if scratch.exists():
             scratch.unlink()
+        scratch_url = f"sqlite:///{scratch.as_posix()}"
+        # Migrated once here, so the service and the worker starting together never race
+        # to create the schema of a fresh SQLite file.
+        from prism.api import db, migrate
+
+        migrate.upgrade(scratch_url)
+        worker_record: dict = {}
+
+        def drained() -> None:
+            db.init_db(scratch_url)
+            try:
+                worker_record.update(wait_for_drain(float(config.get("worker.drain_wait_seconds"))))
+            finally:
+                db.dispose()
+
+        # The service checks credentials: it gets an overlay with a scorer token made for
+        # this run (in place of this machine's config.local.yaml), and the run sends it.
+        import secrets
+
+        import yaml
+
+        scorer_token = secrets.token_urlsafe(32)
+        import tempfile
+
+        # Outside the committed reports directory: the overlay holds a credential.
+        overlay = Path(tempfile.mkdtemp(prefix="prism-latency-")) / "overlay.yaml"
+        overlay.write_text(
+            yaml.safe_dump({"api": {"credentials": {"scorer": scorer_token}, "demo_login": False},
+                            "auth": {"mode": "static"}}),
+            encoding="utf-8",
+        )
         reports = measure_http_latency(
             None,
             ordered,
             app_spec="prism.api.main:app",
+            headers={"Authorization": f"Bearer {scorer_token}"},
+            worker_spec="prism.worker",
             # The offline models are measured: a live loop's pointer is never followed here.
-            env={"PRISM_TRACK": schema.name, "PRISM_DATABASE_URL": f"sqlite:///{scratch.as_posix()}", "PRISM_LIVE": "0"},
+            # The worker runs as its own process, as deployed, not as a thread of the service.
+            env={
+                "PRISM_TRACK": schema.name,
+                "PRISM_DATABASE_URL": scratch_url,
+                "PRISM_LIVE": "0",
+                "PRISM_WORKER_EMBEDDED": "0",
+                "PRISM_LOCAL_CONFIG": str(overlay),
+            },
             warmup=20,
             budget_ms=100.0,
+            before_stop=drained,
         )
         for name, report in reports.items():
             print(f"http {name} {report}")
+        print(f"http worker {worker_record}")
         (metrics_dir / "latency_http.json").write_text(
-            json.dumps({name: report.as_dict() for name, report in reports.items()}, indent=2), encoding="utf-8"
+            json.dumps(
+                {"worker": worker_record, **{name: report.as_dict() for name, report in reports.items()}}, indent=2
+            ),
+            encoding="utf-8",
         )
         print(f"Written -> {metrics_dir / 'latency_http.json'}")
+        overlay.unlink(missing_ok=True)
+        overlay.parent.rmdir()
         # The server process may hold the scratch database a moment after it is told to stop.
         for _ in range(40):
             try:

@@ -1,9 +1,12 @@
+import { bearerFor } from '../lib/credentials'
 import type {
+  AuthConfig,
   Decision,
   DecisionIn,
   DriftReport,
   Health,
   LiveState,
+  Me,
   Metrics,
   Stats,
   TransactionRecord,
@@ -47,20 +50,31 @@ async function readDetail(response: Response): Promise<string | null> {
   }
 }
 
-async function get<T>(path: string): Promise<T> {
+/** Told when the service refuses a credential (401), so the app can send the person to
+ *  sign in again with the service's own reason. */
+let onUnauthorized: ((detail: string | null) => void) | null = null
+
+export function setUnauthorizedHandler(handler: ((detail: string | null) => void) | null): void {
+  onUnauthorized = handler
+}
+
+async function failure(path: string, response: Response): Promise<ApiError> {
+  const detail = await readDetail(response)
+  if (response.status === 401) onUnauthorized?.(detail)
+  return new ApiError(`${path} returned ${response.status}`, response.status, detail)
+}
+
+/** A GET; the boards' reads carry the reading credential unless ``open`` (the health
+ *  check and the sign-in settings, which anyone may ask for). */
+async function get<T>(path: string, open = false): Promise<T> {
+  const token = open ? null : bearerFor('read')
   let response: Response
   try {
-    response = await fetch(`${BASE}${path}`)
+    response = await fetch(`${BASE}${path}`, token ? { headers: { Authorization: `Bearer ${token}` } } : undefined)
   } catch {
     throw new ApiError(`Cannot reach the service at ${BASE}.`, 0)
   }
-  if (!response.ok) {
-    throw new ApiError(
-      `${path} returned ${response.status}`,
-      response.status,
-      await readDetail(response),
-    )
-  }
+  if (!response.ok) throw await failure(path, response)
   return (await response.json()) as T
 }
 
@@ -75,13 +89,7 @@ async function post<T>(path: string, body: unknown, headers: Record<string, stri
   } catch {
     throw new ApiError(`Cannot reach the service at ${BASE}.`, 0)
   }
-  if (!response.ok) {
-    throw new ApiError(
-      `${path} returned ${response.status}`,
-      response.status,
-      await readDetail(response),
-    )
-  }
+  if (!response.ok) throw await failure(path, response)
   return (await response.json()) as T
 }
 
@@ -105,12 +113,18 @@ export const postDecision = (body: DecisionIn, token: string) =>
   post<Decision>('/api/v1/decisions', body, { Authorization: `Bearer ${token}` })
 
 /** A demo persona's verdict credentials; a 404 says this service has no demo login. */
-export const postDemoSession = (role: 'analyst' | 'admin' | 'customer') =>
+export const postDemoSession = (role: 'analyst' | 'admin' | 'customer' | 'guest') =>
   post<{ role: string; credentials: Record<string, string> }>('/api/v1/demo/session', { role })
 
 export const getMetrics = () => get<Metrics>('/api/v1/metrics')
 
-export const getHealth = () => get<Health>('/api/v1/health')
+export const getHealth = () => get<Health>('/api/v1/health', true)
+
+/** How this service signs people in; open, asked before anyone has signed in. */
+export const getAuthConfig = () => get<AuthConfig>('/api/v1/auth/config', true)
+
+/** The signed-in caller and its roles. */
+export const getMe = () => get<Me>('/api/v1/auth/me')
 
 /** The live loop (Indian track); a 404 says the track has none. */
 export const getLive = () => get<LiveState>('/api/v1/live')

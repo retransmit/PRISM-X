@@ -494,6 +494,21 @@ def test_the_http_latency_is_rendered_and_judged(ulb_dir):
     assert "scoring path, champion only" in text and "after the answer" in text
 
 
+def test_the_http_latency_names_the_worker_that_ran_beside_it(ulb_dir):
+    """The figure is taken with the worker in its own process; the file records what the
+    worker finished, and the paragraph says so (and reads the budget from a run, not the
+    worker's record)."""
+    _write(ulb_dir, "latency_http.json", {
+        "worker": {"pending": 0, "failed": 0, "done": 595, "oldest_pending_seconds": None,
+                   "answer_to_done_p99_seconds": 0.08},
+        "unflagged": _latency(17.11, 14.31, 14.34, 16.29, 22.62),
+        "flagged": _latency(16.46, 14.13, 14.13, 15.89, 16.63),
+    })
+    text = render_results(tracks.ULB, load_artifacts(tracks.ULB, ulb_dir))
+    assert "p99 17.11 ms" in text and "within the budget" in text
+    assert "a worker in a process of its own finished all 595 rows" in text
+
+
 def test_a_matrix_without_the_interval_is_refused_as_stale(ulb_dir):
     """experiment_matrix.json from before the paired bootstrap carries no
     difference_ci; the generator refuses it rather than name a winner."""
@@ -742,3 +757,91 @@ def test_the_live_section_sets_the_truth_beside_the_operational_interval(india_d
     text = render_results(tracks.INDIA, load_artifacts(tracks.INDIA, india_dir))
     assert "0.5123" in text and "0.4877" in text
     assert "incumbent" in text, "the bias of the operational backtest is stated"
+
+
+def _load_report(quick: bool = False) -> dict:
+    stage = {
+        "rate": 250, "seconds": 600, "sent": 150000, "answered": 150000, "errors": {}, "p50_ms": 31.0,
+        "p95_ms": 52.5, "p99_ms": 88.4, "within_budget": True,
+        "settle": {"drain_seconds": 12, "nothing_lost": True, "audit_rows_added": 150000, "answered": 150000,
+                   "pending_after_drain": 0, "failed_rows": 0},
+    }
+    return {
+        "quick": quick, "budget_ms": 100, "sustained": stage,
+        "burst": {**stage, "rate": 750, "seconds": 60, "p99_ms": 640.0, "within_budget": False},
+        "ramp": [{**stage, "rate": 300}, {**stage, "rate": 400, "within_budget": False}],
+        "knee": {"held": 300, "first_failed": 400},
+        "verdict": {"sustained_within_budget": True, "burst_nothing_lost": True},
+        "hardware": {"cpu": "Test CPU", "logical_cores": 16, "memory_bytes": 16 * 2**30,
+                     "docker_vm": {"cpus": 16, "memory_bytes": 8 * 2**30}},
+        "stack": {"service_processes": 4, "workers": 3, "database": "postgres:17 in the compose stack",
+                  "load_generator": "the same host"},
+    }
+
+
+def test_the_load_test_is_rendered_from_its_file(india_dir):
+    _write(india_dir, "load.json", _load_report())
+    text = render_results(tracks.INDIA, load_artifacts(tracks.INDIA, india_dir))
+    assert "**Load** (`load.json`)" in text
+    assert "Test CPU, 16 logical cores" in text and "4 service processes and 3 workers" in text
+    assert "**p99 88.40 ms**" in text and "within the budget" in text
+    assert "held at 300 a second and missed at 400" in text
+    assert "nothing lost" in text
+    assert "warm-up" not in text, "a run without a warm-up stage says nothing about one"
+
+
+def test_the_warmup_is_reported_and_not_judged(india_dir):
+    report = _load_report()
+    report["warmup"] = {**report["sustained"], "rate": 20, "seconds": 30, "p99_ms": 2900.0}
+    _write(india_dir, "load.json", report)
+    text = render_results(tracks.INDIA, load_artifacts(tracks.INDIA, india_dir))
+    assert "warm-up of 20 a second for 30 s came first, reported and not judged (p99 2900.00 ms)" in text
+
+
+def test_a_quick_load_run_is_not_rendered_as_a_measurement(india_dir):
+    _write(india_dir, "load.json", _load_report(quick=True))
+    text = render_results(tracks.INDIA, load_artifacts(tracks.INDIA, india_dir))
+    assert "not a measurement" in text and "**p99" not in text.split("**Load**")[1][:200]
+
+
+def test_a_track_without_a_load_run_says_so(india_dir):
+    text = render_results(tracks.INDIA, load_artifacts(tracks.INDIA, india_dir))
+    assert "the load test has not run for this track" in text
+
+
+def test_long_load_latencies_read_in_seconds_and_errors_as_words(india_dir):
+    report = _load_report()
+    report["sustained"] = {**report["sustained"], "p99_ms": 610956.56, "errors": {"ReadTimeout": 197, "ReadError": 1}}
+    _write(india_dir, "load.json", report)
+    text = render_results(tracks.INDIA, load_artifacts(tracks.INDIA, india_dir))
+    assert "**p99 611.0 s**" in text
+    assert "errors: 1 ReadError, 197 ReadTimeout" in text
+
+
+def test_a_saturated_stage_reads_as_capacity_not_as_a_service_latency(india_dir):
+    report = _load_report()
+    report["request_timeout_seconds"] = 30
+    report["senders"] = 1000
+    report["hardware"] = {"measured_in": "a Docker Desktop VM (WSL2)", "cpu": "Test CPU", "logical_cores": 16,
+                          "memory_bytes": 7.4 * 2**30, "docker_vm": None, "host": "a laptop"}
+    report["sustained"] = {
+        **report["sustained"], "answered": 149802, "errors": {"ReadTimeout": 198}, "p99_ms": 610956.56,
+        "within_budget": False, "service_p50_ms": 9000.0, "service_p99_ms": 29000.0,
+        "send_lag_p99_ms": 607326.24, "completed_per_second": 123.9,
+        "settle": {"check": "by id", "answered": 149802, "unanswered": 198, "answered_missing": 0,
+                   "unanswered_recorded": 197, "pending_after_drain": 0, "failed_rows": 0,
+                   "drain_seconds": 600, "nothing_lost": True},
+    }
+    report["verdict"]["sustained_within_budget"] = False
+    report["ramp"] = [{**report["ramp"][0], "rate": 50, "seconds": 30},
+                      {**report["ramp"][1], "rate": 100, "seconds": 30}]
+    report["knee"] = {"held": 50, "first_failed": 100}
+    _write(india_dir, "load.json", report)
+    text = render_results(tracks.INDIA, load_artifacts(tracks.INDIA, india_dir))
+    assert "Test CPU, as seen inside a Docker Desktop VM (WSL2): 16 logical cores, 7.4 GiB; the host: a laptop" in text
+    assert "198 got no answer within the 30 s timeout" in text
+    assert "the service carried 123.9 a second" in text
+    assert "service time from the send p99 29.0 s" in text
+    assert "waiting for one of 1,000 senders, all busy (send lag p99 607.3 s)" in text
+    assert "every answered payment has its row (checked by id; 197 unanswered ones were recorded too)" in text
+    assert "held at 50 a second and missed at 100 (steps of 50, 30 s each, so the knee lies between them)" in text

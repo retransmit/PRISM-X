@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, getHealth, getMetrics, getStats, getTransactions, postDecision } from './client'
+import {
+  ApiError, getAuthConfig, getHealth, getMetrics, getStats, getTransactions, postDecision, setUnauthorizedHandler,
+} from './client'
 
 function mockFetch(body: unknown, ok = true, status = 200) {
   const fetchMock = vi.fn().mockResolvedValue({
@@ -127,5 +129,40 @@ describe('postDecision', () => {
     await expect(
       postDecision({ transaction_id: 'txn-9', verdict: 'fraud', note: null }, 'analyst-secret'),
     ).rejects.toMatchObject({ status: 404, detail: 'Transaction txn-9 is not in the audit log.' })
+  })
+})
+
+describe('credentials on every call', () => {
+  afterEach(() => window.localStorage.clear())
+
+  it('sends the viewer token on reads', async () => {
+    window.localStorage.setItem('prism.credential.viewer', 'v-tok')
+    const fetchMock = mockFetch({})
+    await getStats()
+    expect(fetchMock.mock.calls[0][1]?.headers?.Authorization).toBe('Bearer v-tok')
+  })
+
+  it('falls back to the analyst token on reads, the analyst also reading the boards', async () => {
+    window.localStorage.setItem('prism.credential.analyst', 'a-tok')
+    const fetchMock = mockFetch({})
+    await getStats()
+    expect(fetchMock.mock.calls[0][1]?.headers?.Authorization).toBe('Bearer a-tok')
+  })
+
+  it('a 401 surfaces as ApiError with status 401 and tells the app', async () => {
+    const seen: string[] = []
+    setUnauthorizedHandler((detail) => seen.push(detail ?? ''))
+    mockFetch({ detail: 'This needs a bearer credential.' }, false, 401)
+    await expect(getStats()).rejects.toMatchObject({ status: 401 })
+    expect(seen).toEqual(['This needs a bearer credential.'])
+    setUnauthorizedHandler(null)
+  })
+
+  it('asks for the sign-in settings without a credential', async () => {
+    window.localStorage.setItem('prism.credential.viewer', 'v-tok')
+    const fetchMock = mockFetch({ mode: 'static', demo_login: false, issuer: null, client_id: null, scopes: null })
+    const settings = await getAuthConfig()
+    expect(settings.mode).toBe('static')
+    expect(fetchMock.mock.calls[0][1]?.headers?.Authorization).toBeUndefined()
   })
 })

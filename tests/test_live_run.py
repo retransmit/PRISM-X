@@ -28,9 +28,12 @@ class Recorder:
         self.client = client
         self.sent: list[tuple[str, dict]] = []
         self.flagged: dict[str, bool] = {}
+        # (the endpoint's last path part, the Authorization header it carried)
+        self.auth: list[tuple[str, str | None]] = []
 
     def post(self, path, json=None, headers=None):
         self.sent.append((path, dict(json or {})))
+        self.auth.append((path.rsplit("/", 1)[-1], (headers or {}).get("Authorization")))
         response = self.client.post(path, json=json, headers=headers)
         if path.endswith("/predict") and response.status_code == 200:
             self.flagged[json["transaction_id"]] = response.json()["flagged"]
@@ -38,6 +41,7 @@ class Recorder:
 
     def get(self, path, headers=None):
         self.sent.append((path, {}))
+        self.auth.append((path.rsplit("/", 1)[-1], (headers or {}).get("Authorization")))
         return self.client.get(path, headers=headers)
 
     def predicts(self) -> list[dict]:
@@ -92,6 +96,7 @@ def _play(deployment, stream, settings, tmp_path, monkeypatch):
         out = tmp_path / "run.json"
         summary = runner.run(
             recorder, stream, settings, label_token=CREDENTIALS["label_feed"], retrain_fn=fake_retrain, out=out,
+            scorer_token=CREDENTIALS["scorer"], viewer_token=CREDENTIALS["viewer"],
         )
     return recorder, retrains, summary, json.loads(out.read_text(encoding="utf-8"))
 
@@ -329,3 +334,25 @@ def test_a_promotion_the_service_never_serves_stops_the_run(deployment, stream, 
 
     with pytest.raises(RuntimeError, match="did not swap to the promoted bundle day-002-absent after 3 health checks"):
         _service_run(deployment, stream, settings, tmp_path, monkeypatch, promoted)
+
+
+def test_the_runner_sends_each_call_with_its_role(played):
+    recorder, _, _, _ = played
+    seen: dict[str, set] = {}
+    for endpoint, header in recorder.auth:
+        seen.setdefault(endpoint, set()).add(header)
+    assert seen["predict"] == {f"Bearer {CREDENTIALS['scorer']}"}
+    assert seen["stats"] == {f"Bearer {CREDENTIALS['viewer']}"}
+    assert seen["labels"] == {f"Bearer {CREDENTIALS['label_feed']}"}
+    assert seen["health"] == {None}, "the health check is open"
+
+
+def test_the_runner_refuses_to_start_without_its_tokens(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "argv", ["prism.live.run"])
+    monkeypatch.setenv("PRISM_LABEL_TOKEN", "label")
+    monkeypatch.setenv("PRISM_VIEWER_TOKEN", "viewer")
+    monkeypatch.delenv("PRISM_SCORER_TOKEN", raising=False)
+    with pytest.raises(SystemExit, match="PRISM_SCORER_TOKEN"):
+        runner.main()

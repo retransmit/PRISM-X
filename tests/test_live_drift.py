@@ -191,7 +191,7 @@ def test_score_drift_counts_only_the_rows_the_serving_bundle_scored(deployment, 
     for i, (_, row) in enumerate(frame.iloc[100:120].iterrows()):
         db.log_transaction(
             transaction_id=f"old-{i}", features={}, primary_model="xgboost", risk_score=0.5, flagged=False,
-            latency_ms=1.0, scores=[], explanation=None, amount=float(row["amount"]),
+            latency_ms=1.0, scores=[], amount=float(row["amount"]),
             time_feature=float(row["tx_time_seconds"]), request=payload_from(row), bundle_id="day-001-abcdef",
         )
     with service(engine) as client:

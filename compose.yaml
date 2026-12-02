@@ -1,0 +1,106 @@
+# Prism in one command: Postgres, migrations, the service, the worker and the dashboard.
+#   python deploy/make_secrets.py      # once: writes ./secrets/
+#   docker compose up -d --build       # dashboard on http://localhost:${PRISM_DASHBOARD_PORT:-8080}
+# Models are read from ./models (train them first, see the README). Settings are PRISM__
+# variables; secrets are files under ./secrets, mounted and read through PRISM__..._FILE.
+name: prism
+
+x-prism: &prism
+  image: prism:latest
+  build: .
+  restart: unless-stopped
+  volumes:
+    - ./models:/app/models:ro
+    # The pipeline's measured results, which the dashboard's model comparison reads.
+    - ./reports:/app/reports:ro
+  secrets: [database_url, scorer, viewer, analyst, customer, label_feed, monitor]
+  environment: &prism-env
+    PRISM_TRACK: ${PRISM_TRACK:-ulb}
+    PRISM_WORKER_EMBEDDED: "0"
+    PRISM__LOGGING__JSON: "true"
+    # One compute thread per process: each serves one payment at a time, and the libraries'
+    # default of a thread per CPU in every process makes the processes fight over the CPUs.
+    OMP_NUM_THREADS: "1"
+    MKL_NUM_THREADS: "1"
+    OPENBLAS_NUM_THREADS: "1"
+    PRISM__API__MIGRATE_ON_START: "false"
+    PRISM__API__DATABASE_URL_FILE: /run/secrets/database_url
+    PRISM__API__CREDENTIALS__SCORER_FILE: /run/secrets/scorer
+    PRISM__API__CREDENTIALS__VIEWER_FILE: /run/secrets/viewer
+    PRISM__API__CREDENTIALS__ANALYST_FILE: /run/secrets/analyst
+    PRISM__API__CREDENTIALS__CUSTOMER_FILE: /run/secrets/customer
+    PRISM__API__CREDENTIALS__LABEL_FEED_FILE: /run/secrets/label_feed
+    PRISM__API__CREDENTIALS__MONITOR_FILE: /run/secrets/monitor
+
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    # Room for every process's pool: (service processes + workers) x (db_pool_size + db_max_overflow).
+    command: ["postgres", "-c", "max_connections=300"]
+    environment:
+      POSTGRES_USER: prism
+      POSTGRES_DB: prism
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prism -d prism"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *prism
+    command: ["prism-migrate"]
+    restart: "no"
+    depends_on:
+      db: {condition: service_healthy}
+
+  api:
+    <<: *prism
+    command: ["prism-serve"]
+    environment:
+      <<: *prism-env
+      PRISM__API__PROCESSES: ${PRISM_PROCESSES:-2}
+      # Only the dashboard's proxy reaches the service on the compose network.
+      PRISM__API__FORWARDED_ALLOW_IPS: "*"
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz')"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+
+  worker:
+    <<: *prism
+    command: ["prism-worker"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  dashboard:
+    build: ./frontend
+    image: prism-dashboard:latest
+    restart: unless-stopped
+    environment:
+      PRISM_API_UPSTREAM: http://api:8000
+    ports:
+      - "${PRISM_DASHBOARD_PORT:-8080}:8080"
+    depends_on:
+      api: {condition: service_healthy}
+
+secrets:
+  postgres_password: {file: ./secrets/postgres_password.txt}
+  database_url: {file: ./secrets/database_url.txt}
+  scorer: {file: ./secrets/scorer.txt}
+  viewer: {file: ./secrets/viewer.txt}
+  analyst: {file: ./secrets/analyst.txt}
+  customer: {file: ./secrets/customer.txt}
+  label_feed: {file: ./secrets/label_feed.txt}
+  monitor: {file: ./secrets/monitor.txt}
+
+volumes:
+  pgdata:

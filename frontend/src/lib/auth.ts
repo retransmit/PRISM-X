@@ -69,7 +69,7 @@ export function setStoredUser(user: AuthUser | null): void {
 /** Ask the service for the persona's verdict credentials and keep them in this
  *  browser. Null when they were stored; otherwise the reason, in the service's own
  *  words when it gave one (a deployment without api.demo_login answers 404). */
-export async function startDemoSession(role: DemoRole): Promise<string | null> {
+export async function startDemoSession(role: DemoRole | 'guest'): Promise<string | null> {
   try {
     const session = await postDemoSession(role)
     const issued = Object.keys(session.credentials)

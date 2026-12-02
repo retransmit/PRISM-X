@@ -2,6 +2,15 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
+import * as oidc from './lib/oidc'
+
+vi.mock('./lib/oidc', () => ({
+  startSignIn: vi.fn(async () => undefined),
+  finishSignIn: vi.fn(async () => false),
+  restoreSignIn: vi.fn(async () => false),
+  accessToken: vi.fn(() => null),
+  signOut: vi.fn(async () => undefined),
+}))
 
 const transactions = [
   {
@@ -174,5 +183,29 @@ describe('App', () => {
     await userEvent.click(screen.getByRole('tab', { name: 'Customer' }))
     expect(window.location.hash).toBe('#customer')
     expect(screen.getByRole('tab', { name: 'Customer' })).toHaveAttribute('aria-selected', 'true')
+  })
+})
+
+
+describe('App with the bank sign-in', () => {
+  it('finishes a sign-in on load and shows who signed in', async () => {
+    vi.mocked(oidc.finishSignIn).mockResolvedValueOnce(true)
+    stubApi()
+    const boards = vi.mocked(fetch)
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      if (url.includes('/auth/config')) {
+        const body = { mode: 'oidc', demo_login: false, issuer: 'https://idp.test', client_id: 'prism', scopes: 'openid' }
+        return Promise.resolve({ ok: true, status: 200, json: async () => body })
+      }
+      if (url.includes('/auth/me')) {
+        const body = { subject: 'alice@bank.test', roles: ['analyst', 'viewer'] }
+        return Promise.resolve({ ok: true, status: 200, json: async () => body })
+      }
+      return boards(url, init)
+    }))
+    window.location.hash = 'overall'
+    render(<App />)
+    await waitFor(() => expect(screen.getAllByText(/alice@bank\.test/).length).toBeGreaterThan(0))
+    expect(oidc.finishSignIn).toHaveBeenCalled()
   })
 })

@@ -12,6 +12,7 @@ pytest.importorskip("xgboost")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from tests.conftest import drain_all  # noqa: E402
 from prism import config, tracks  # noqa: E402
 from prism.api import db, schemas  # noqa: E402
 from prism.api.inference import InferenceEngine  # noqa: E402
@@ -114,6 +115,7 @@ def test_predict_scores_an_indian_row_and_the_log_becomes_its_history(client, de
     first = client.post("/api/v1/predict", json=normal)
     assert first.status_code == 200, first.text
     assert [s["model_name"] for s in first.json()["scores"]] == ["xgboost"]
+    drain_all()
     logged = client.get("/api/v1/transactions?limit=1").json()[0]
     assert {s["model_name"] for s in logged["scores"]} == {"isolation_forest", "xgboost"}
 
@@ -273,3 +275,22 @@ def test_explanation_carries_reason_codes(client, deployment):
     assert first["code"] in ("VEL", "AMT", "NEW", "NET", "LOC", "CHN", "MER", "PRD", "TIM")
     assert 0.0 < first["share"] <= 1.0 and first["features"]
     assert sum(c["share"] for c in body["reason_codes"]) <= 1.0 + 1e-9
+
+
+def test_loading_the_engine_loads_the_contract_before_the_first_payment(deployment, monkeypatch):
+    """The contract takes seconds to load the first time; it is loaded with the engine, so a
+    service reports ready only once its first payment will not pay for it."""
+    from prism import contract
+    from prism.api.inference import InferenceEngine
+
+    calls = {"n": 0}
+    real = contract.load
+
+    def counting():
+        calls["n"] += 1
+        return real()
+
+    monkeypatch.setattr(contract, "load", counting)
+    model_dir, _, _ = deployment
+    InferenceEngine(model_dir, track="india").load()
+    assert calls["n"] >= 1

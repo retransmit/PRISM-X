@@ -104,6 +104,10 @@ export interface TransactionRecord {
   channel?: string | null
   currency?: string | null
   decisions?: TransactionDecisions
+  /** The work after the answer (challengers, explanation): pending until a worker
+   *  finishes it, failed with the reason. Absent in old fixtures. */
+  completion?: 'pending' | 'done' | 'failed'
+  completion_error?: string | null
 }
 
 export interface BenchmarkRow {
@@ -176,6 +180,16 @@ export interface Stats {
   first_received_at: string | null
   last_received_at: string | null
   cards: CardSummary[]
+  /** The backlog of work after the answer; absent from services before the worker. */
+  completion?: CompletionSummary
+}
+
+export interface CompletionSummary {
+  pending: number
+  done: number
+  failed: number
+  oldest_pending_seconds: number | null
+  answer_to_done_p99_seconds: number | null
 }
 
 /** One retrain of the live loop, as the bundles' event log records it. */
@@ -212,4 +226,19 @@ export interface DriftReport {
   score: { psi: number; state: DriftState } | null
   score_rows: number
   features: { feature: string; psi: number; state: DriftState }[]
+}
+
+/** How the dashboard signs in, from GET /api/v1/auth/config (open). */
+export interface AuthConfig {
+  mode: 'static' | 'oidc'
+  demo_login: boolean
+  issuer: string | null
+  client_id: string | null
+  scopes: string | null
+}
+
+/** The signed-in caller, from GET /api/v1/auth/me. */
+export interface Me {
+  subject: string
+  roles: string[]
 }

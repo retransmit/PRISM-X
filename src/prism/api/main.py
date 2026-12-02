@@ -19,20 +19,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import secrets
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from typing import Literal
 
 import numpy as np
 import pandas as pd
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from sqlalchemy.exc import SQLAlchemyError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from prism import config, tracks
-from prism.api import db, schemas
+from prism import config, logs, tracks, worker
+from prism.api import auth, db, schemas, telemetry
+from prism.api.auth import Principal, requires
 from prism.api.inference import InferenceEngine
 from prism.api.schemas import (
     DecisionIn,
@@ -49,6 +54,8 @@ from prism.api.schemas import (
 )
 from prism.features import velocity
 from prism.live import bundles, drift
+
+log = logging.getLogger("prism.api")
 
 engine: InferenceEngine | None = None
 # Why no engine is served, for /health, when loading refused or failed.
@@ -74,17 +81,20 @@ def _load_serving_engine() -> InferenceEngine:
             bundle_id, directory = bundles.serving_dir(schema)
         except ValueError as exc:
             bundle_error = str(exc)
-            print(f"[api] {bundle_error}; serving the offline directory")
+            log.warning(f"{bundle_error}; serving the offline directory")
     if bundle_id != bundles.OFFLINE:
         try:
             loaded = InferenceEngine(model_dir=directory, track=schema.name).load()
+            loaded.bundle_id = bundle_id
             serving_bundle, bundle_error = bundle_id, None
             return loaded
         except Exception as exc:  # noqa: BLE001  a broken bundle must not keep the service down
             bundle_error = f"Bundle {bundle_id} at {directory} could not be loaded: {exc}"
-            print(f"[api] {bundle_error}; serving the offline directory")
+            log.warning(f"{bundle_error}; serving the offline directory")
     serving_bundle = bundles.OFFLINE
-    return InferenceEngine().load()
+    loaded = InferenceEngine().load()
+    loaded.bundle_id = bundles.OFFLINE
+    return loaded
 
 
 def _poll_bundle() -> None:
@@ -118,7 +128,7 @@ def _poll_bundle() -> None:
             bundle_id, directory = bundles.serving_dir(schema)
         except ValueError as exc:
             bundle_error = str(exc)
-            print(f"[api] {bundle_error}; still serving {serving_bundle}")
+            log.warning(f"{bundle_error}; still serving {serving_bundle}")
             return
         if bundle_id == serving_bundle:
             return
@@ -126,12 +136,13 @@ def _poll_bundle() -> None:
             loaded = InferenceEngine(model_dir=directory, track=schema.name).load()
         except Exception as exc:  # noqa: BLE001
             bundle_error = f"Bundle {bundle_id} at {directory} could not be loaded: {exc}"
-            print(f"[api] {bundle_error}; still serving {serving_bundle}")
+            log.warning(f"{bundle_error}; still serving {serving_bundle}")
             return
+        loaded.bundle_id = bundle_id
         engine, engine_error = loaded, None
         serving_bundle, bundle_error = bundle_id, None
         schemas.set_active_schema(loaded.schema)
-        print(f"[api] serving bundle {bundle_id} (primary {loaded.primary})")
+        log.info(f"serving bundle {bundle_id} (primary {loaded.primary})")
     finally:
         _poll_lock.release()
 
@@ -140,6 +151,9 @@ def _poll_bundle() -> None:
 async def lifespan(app: FastAPI):
     global engine, engine_error
     global bundle_error
+    logs.setup()
+    # Settings that would serve the wrong people stop the service before it listens.
+    auth.check_auth_settings()
     db.init_db()
     _poll.update({"at": float("-inf"), "pointer": None})
     _drift_cache.clear()
@@ -154,17 +168,38 @@ async def lifespan(app: FastAPI):
         # Requests are validated against the track the engine serves, so a
         # payload from the other track is a 422 naming the track, not a 500.
         schemas.set_active_schema(engine.schema)
-        print(f"[api] track: {engine.schema.name}")
-        print(f"[api] loaded models: {', '.join(engine.models)}")
-        print(f"[api] primary model: {engine.primary}")
+        log.info(f"track: {engine.schema.name}")
+        log.info(f"loaded models: {', '.join(engine.models)}")
+        log.info(f"primary model: {engine.primary}")
     except (RuntimeError, FileNotFoundError, ValueError) as exc:
         # Start anyway so /health can explain what is wrong (no models, an
         # unvouched directory, a model calibrated under an earlier form),
         # rather than the server refusing to boot with a stack trace.
-        print(f"[api] STARTING WITHOUT MODELS: {exc}")
+        log.warning(f"STARTING WITHOUT MODELS: {exc}")
         engine = None
         engine_error = str(exc)
+    stop, thread = _start_embedded_worker()
     yield
+    if stop is not None:
+        stop.set()
+        thread.join(timeout=10.0)
+
+
+def _start_embedded_worker() -> tuple[threading.Event | None, threading.Thread | None]:
+    """In development the worker runs as a thread of the service (worker.embedded), so
+    one command gives explained alerts; a deployment runs prism-worker instead."""
+    if not config.flag("worker.embedded"):
+        return None, None
+    schema = engine.schema if engine is not None else tracks.active()
+    preloaded = {serving_bundle: engine} if engine is not None else None
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=worker.run, args=(worker.BundleEngines(schema, preloaded=preloaded), stop),
+        name="prism-embedded-worker", daemon=True,
+    )
+    thread.start()
+    log.info("embedded worker started")
+    return stop, thread
 
 
 app = FastAPI(
@@ -174,6 +209,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(telemetry.RequestMetrics)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=config.get("api.cors_origins", ["http://localhost:5173"]),
@@ -181,6 +217,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(SQLAlchemyError)
+async def audit_log_unreachable(request, exc: SQLAlchemyError):
+    """Any endpoint whose audit-log read or write fails answers 503, so a caller (an
+    authorisation switch) can retry or fall back; a payment is never answered without
+    its row."""
+    return JSONResponse(
+        status_code=503,
+        content={"detail": f"The audit log could not be reached, so the request was not served: {type(exc).__name__}."},
+    )
 
 
 def get_engine() -> InferenceEngine:
@@ -209,6 +256,40 @@ def get_engine_optional() -> InferenceEngine | None:
     """
     _poll_bundle()
     return engine
+
+
+@app.get("/metrics")
+def metrics_exposition(_caller: Principal = Depends(requires("monitor"))) -> Response:
+    """The Prometheus metrics: requests, latency, predictions, the backlog after the answer
+    and the serving bundle. No cardholder data. Needs the monitor role, which reads nothing
+    else, so the bank's Prometheus holds a token that cannot read payments."""
+    if not config.get("metrics.enabled", True):
+        raise HTTPException(status_code=404, detail="Metrics are off on this service (metrics.enabled).")
+    from prometheus_client import CONTENT_TYPE_LATEST
+
+    return Response(content=telemetry.exposition(), media_type=CONTENT_TYPE_LATEST)
+
+
+@app.get("/healthz")
+def healthz() -> dict:
+    """Liveness: the process answers. An orchestrator restarts a process that stops answering."""
+    return {"status": "alive"}
+
+
+@app.get("/readyz")
+def readyz(active: InferenceEngine | None = Depends(get_engine_optional)) -> JSONResponse:
+    """Readiness: models loaded and the audit log answering. A process that is not ready
+    gets no traffic but is not restarted, since it may only be waiting."""
+    if active is None:
+        return JSONResponse(status_code=503, content={"status": "not_ready", "detail": f"No models loaded: {engine_error}"})
+    try:
+        db.ping()
+    except SQLAlchemyError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "detail": f"The audit log does not answer: {type(exc).__name__}."},
+        )
+    return JSONResponse(content={"status": "ready"})
 
 
 @app.get("/api/v1/health")
@@ -275,7 +356,7 @@ def _stored_or_conflict(transaction_id: str, request_hash: str) -> PredictionOut
 @app.post("/api/v1/predict", response_model=PredictionOut)
 def predict(
     transaction: TransactionIn,
-    background: BackgroundTasks,
+    _caller: Principal = Depends(requires("scorer")),
     active: InferenceEngine = Depends(get_engine),
 ) -> PredictionOut:
     started = time.perf_counter()
@@ -298,6 +379,9 @@ def predict(
     # One instant for the answer and the audit row, so a retry answered from
     # the row reports the same time the first answer did.
     received_at = datetime.now(timezone.utc)
+    # The service time stored and answered: everything up to the audit write. The write
+    # itself cannot be timed into the row it commits.
+    service_ms = (time.perf_counter() - started) * 1000
     try:
         db.log_transaction(
             transaction_id=transaction_id,
@@ -305,9 +389,8 @@ def predict(
             primary_model=result["primary_model"],
             risk_score=result["risk_score"],
             flagged=result["flagged"],
-            latency_ms=result["latency_ms"],
+            latency_ms=service_ms,
             scores=result["scores"],
-            explanation=None,
             context=transaction.context(),
             amount=float(scored[schema.amount_column]),
             time_feature=float(scored[schema.time_column]),
@@ -316,15 +399,23 @@ def predict(
             request_hash=request_hash,
             received_at=received_at,
             request={**scored, "transaction_id": transaction_id, "merchant": transaction.merchant},
-            bundle_id=serving_bundle,
+            # The engine that scored the row names its bundle, so a swap between the
+            # engine's lookup and this write cannot credit the row to the next bundle.
+            bundle_id=getattr(active, "bundle_id", None) or serving_bundle,
+            model_fingerprint=getattr(active, "fingerprint", None) or None,
         )
     except db.DuplicateTransaction:
         # Two identical requests raced; the first one's row is the answer.
         return _stored_or_conflict(transaction_id, request_hash)
+    except SQLAlchemyError as exc:
+        # No row, no answer: a payment Prism cannot record is not one it may answer.
+        raise HTTPException(
+            status_code=503,
+            detail=f"The audit log could not be written, so the payment was not answered: {type(exc).__name__}.",
+        ) from exc
 
-    service_ms = (time.perf_counter() - started) * 1000
-    # The answer goes out now; the challengers and the explanation follow it.
-    background.add_task(_complete, active, transaction_id, result, service_ms)
+    telemetry.count_prediction(result["primary_model"], bool(result["flagged"]))
+    # The answer goes out now; a worker adds the challengers and the explanation.
     return PredictionOut(
         transaction_id=transaction_id,
         flagged=result["flagged"],
@@ -337,30 +428,11 @@ def predict(
     )
 
 
-def _complete(active: InferenceEngine, transaction_id: str, result: dict, service_ms: float) -> None:
-    """After the answer: the challengers' scores and, for an alert, the
-    explanation, onto the audit row. A failure here is printed and the row
-    keeps what the request wrote; the answer was already given."""
-    scores = list(result["scores"])
-    explanation = None
-    # Each part on its own: a challenger that fails must not cost the alert
-    # its explanation, and the other way round.
-    try:
-        scores += active.score_challengers(result["frame"])
-    except Exception as exc:  # noqa: BLE001  the row is the record; nothing here may hide it
-        print(f"[api] challengers for {transaction_id} failed: {exc}")
-    try:
-        explain_only_when_flagged = config.get("api.explain_when_flagged_only", True)
-        if result["flagged"] or not explain_only_when_flagged:
-            explanation = active.explain(result["frame"], raw=result["features"])
-    except Exception as exc:  # noqa: BLE001
-        print(f"[api] explanation of {transaction_id} failed: {exc}")
-    db.complete_transaction(transaction_id, scores=scores, explanation=explanation, latency_ms=service_ms)
-
-
 @app.post("/api/v1/explain")
 def explain(
-    transaction: TransactionIn, active: InferenceEngine = Depends(get_engine)
+    transaction: TransactionIn,
+    _caller: Principal = Depends(requires("analyst")),
+    active: InferenceEngine = Depends(get_engine),
 ) -> dict:
     """SHAP attribution for any transaction, flagged or not."""
     if active.explainer is None:
@@ -377,7 +449,9 @@ def explain(
 
 
 @app.get("/api/v1/metrics", response_model=MetricsOut)
-def metrics(active: InferenceEngine = Depends(get_engine)) -> MetricsOut:
+def metrics(
+    _caller: Principal = Depends(requires("viewer")), active: InferenceEngine = Depends(get_engine)
+) -> MetricsOut:
     processed, flagged = db.counts()
 
     benchmark_path = active.schema.metrics_dir / "benchmark.json"
@@ -400,16 +474,17 @@ def metrics(active: InferenceEngine = Depends(get_engine)) -> MetricsOut:
         thresholds={name: active.threshold_for(name) for name in active.models},
         processed=processed,
         flagged=flagged,
-        mean_latency_ms=active.mean_latency_ms,
+        mean_latency_ms=db.mean_latency(int(config.get("api.stats_window", 1000))),
         benchmark=benchmark,
         pr_curves=pr_curves,
     )
 
 
 @app.get("/api/v1/stats", response_model=StatsOut)
-def stats() -> StatsOut:
+def stats(_caller: Principal = Depends(requires("viewer"))) -> StatsOut:
     """Counters from the audit log. Needs no models, so it never 503s."""
     summary = db.stats(window=int(config.get("api.stats_window", 1000)))
+    summary["completion"] = db.completion_summary()
     for key in ("first_received_at", "last_received_at"):
         if summary[key] is not None:
             summary[key] = _iso_utc(datetime.fromisoformat(summary[key]))
@@ -425,7 +500,8 @@ def _iso_utc(moment: datetime) -> str:
     """
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
-    return moment.isoformat()
+    # Postgres hands timestamptz back in the server's own zone; the API speaks UTC.
+    return moment.astimezone(timezone.utc).isoformat()
 
 
 def _decision_dict(decision: db.Decision | None) -> dict | None:
@@ -434,6 +510,7 @@ def _decision_dict(decision: db.Decision | None) -> dict | None:
     return {
         "transaction_id": decision.transaction_id,
         "actor": decision.actor,
+        "actor_subject": decision.actor_subject,
         "verdict": decision.verdict,
         "note": decision.note,
         "decided_at": _iso_utc(decision.decided_at),
@@ -442,11 +519,16 @@ def _decision_dict(decision: db.Decision | None) -> dict | None:
 
 @app.get("/api/v1/transactions")
 def transactions(
-    limit: int = 50, flagged: bool | None = None, card_id: str | None = None
+    limit: int = 50,
+    flagged: bool | None = None,
+    card_id: str | None = None,
+    completion: Literal["pending", "done", "failed"] | None = None,
+    _caller: Principal = Depends(requires("viewer")),
 ) -> list[dict]:
     """Recent audit-log rows: the feed (no filter), the alert queue
-    (flagged=true) and one cardholder's history (card_id)."""
-    rows = db.recent(limit=min(limit, 500), flagged=flagged, card_id=card_id)
+    (flagged=true), one cardholder's history (card_id), and the rows whose work after
+    the answer is pending or failed (completion), for an operator."""
+    rows = db.recent(limit=min(limit, 500), flagged=flagged, card_id=card_id, completion=completion)
     decisions = db.latest_decisions([row.transaction_id for row in rows])
     return [
         {
@@ -465,6 +547,8 @@ def transactions(
             "explanation": json.loads(row.explanation_json)
             if row.explanation_json
             else None,
+            "completion": row.completion,
+            "completion_error": row.completion_error,
             "decisions": {
                 "analyst": _decision_dict(decisions.get(row.transaction_id, {}).get("analyst")),
                 "customer": _decision_dict(decisions.get(row.transaction_id, {}).get("customer")),
@@ -476,82 +560,13 @@ def transactions(
 
 # The tokens config.local.yaml.example ships with; a deployment that kept
 # them would accept verdicts from anyone who read the example.
-PLACEHOLDER_CREDENTIALS = {
-    "replace-with-a-long-random-string",
-    "replace-with-another-long-random-string",
-    "replace-with-a-third-long-random-string",
+# The roles each demo persona acts as. The scorer and the label feed are never handed out.
+DEMO_PERSONA_ROLES = {
+    "analyst": ("analyst",),
+    "customer": ("customer", "viewer"),
+    "admin": ("analyst", "customer"),
+    "guest": ("viewer",),
 }
-
-
-# Every role a credential can name. Each needs its own token, so the label feed can
-# never post a verdict and the analyst console can never post a label.
-CREDENTIAL_ROLES = ("analyst", "customer", "label_feed")
-
-
-def _configured_credentials(allowed: tuple[str, ...], what: str) -> dict[str, str]:
-    """The configured token of every role, refused with a 503 unless one of ``allowed``
-    has a token and no token is a placeholder or shared between roles."""
-    configured = config.get("api.credentials", {}) or {}
-    credentials = {
-        name: str(token) for name, token in configured.items() if name in CREDENTIAL_ROLES and token
-    }
-    if not any(name in credentials for name in allowed):
-        raise HTTPException(
-            status_code=503,
-            detail=f"No {what} credentials are configured: set api.credentials "
-            f"({', '.join(allowed)}) in config.local.yaml.",
-        )
-    if any(token in PLACEHOLDER_CREDENTIALS for token in credentials.values()):
-        raise HTTPException(
-            status_code=503,
-            detail="api.credentials still holds a placeholder from config.local.yaml.example; set real tokens.",
-        )
-    if len(set(credentials.values())) < len(credentials):
-        raise HTTPException(
-            status_code=503,
-            detail="api.credentials gives the same token to more than one role; each role needs its own.",
-        )
-    return credentials
-
-
-def _role_from_credential(allowed: tuple[str, ...], what: str):
-    """A dependency answering the role whose credential the request carries, refusing
-    any role outside ``allowed``.
-
-    Verdicts and labels both teach the model, so whoever can post one can steer it. The
-    role is read from a bearer token, never from the body.
-    """
-
-    def role(authorization: str | None = Header(default=None)) -> str:
-        credentials = _configured_credentials(allowed, what)
-        scheme, _, token = (authorization or "").partition(" ")
-        token = token.strip()
-        if scheme.lower() != "bearer" or not token:
-            raise HTTPException(
-                status_code=401,
-                detail=f"A {what} needs a bearer credential ({', '.join(allowed)}).",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        # Compared as bytes: compare_digest refuses non-ASCII text, and a stray
-        # character in a header must be a 401, not a 500.
-        presented = token.encode("utf-8")
-        for name, expected in credentials.items():
-            if name in allowed and secrets.compare_digest(presented, expected.encode("utf-8")):
-                return name
-        raise HTTPException(
-            status_code=401,
-            detail=f"The credential is not one this service accepts a {what} from.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    return role
-
-
-_actor_from_credential = _role_from_credential(("analyst", "customer"), "verdict")
-_label_feed_from_credential = _role_from_credential(("label_feed",), "label")
-
-# The verdict roles each demo persona acts as. The label feed is never handed out.
-DEMO_PERSONA_ROLES = {"analyst": ("analyst",), "customer": ("customer",), "admin": ("analyst", "customer")}
 
 
 @app.post("/api/v1/demo/session")
@@ -565,8 +580,29 @@ def demo_session(session: DemoSessionIn) -> dict:
             detail="Demo login is off on this service (api.demo_login); verdicts need each role's own credential.",
         )
     roles = DEMO_PERSONA_ROLES[session.role]
-    credentials = _configured_credentials(roles, "verdict")
+    credentials = auth.static_credentials()
     return {"role": session.role, "credentials": {name: credentials[name] for name in roles if name in credentials}}
+
+
+@app.get("/api/v1/auth/config")
+def auth_config() -> dict:
+    """How the dashboard signs in here: static tokens (development and the demo) or the
+    bank's OpenID Connect provider. Open, so a dashboard can ask before anyone signs in."""
+    mode = str(config.get("auth.mode"))
+    oidc_mode = mode == "oidc"
+    return {
+        "mode": mode,
+        "demo_login": bool(config.get("api.demo_login", False)) and not oidc_mode,
+        "issuer": str(config.get("auth.oidc.issuer")) if oidc_mode else None,
+        "client_id": str(config.get("auth.oidc.client_id")) if oidc_mode else None,
+        "scopes": str(config.get("auth.oidc.scopes")) if oidc_mode else None,
+    }
+
+
+@app.get("/api/v1/auth/me")
+def auth_me(caller: Principal = Depends(auth.current_principal)) -> dict:
+    """The signed-in caller and every role it holds, implied ones included."""
+    return {"subject": caller.subject, "roles": sorted(auth.implied_roles(caller.roles))}
 
 
 def _live_track_only() -> tracks.TrackSchema:
@@ -591,33 +627,33 @@ def _label_dict(row: db.Label) -> dict:
 
 
 @app.post("/api/v1/decisions", response_model=DecisionOut, status_code=201)
-def decide(decision: DecisionIn, actor: str = Depends(_actor_from_credential)) -> DecisionOut:
+def decide(decision: DecisionIn, caller: Principal = Depends(requires("analyst", "customer"))) -> DecisionOut:
     """Record an analyst verdict or a cardholder response, as the role the
-    credential names. Append-only."""
+    credential holds (analyst when it holds both), with the credential's subject.
+    Append-only."""
+    actor = "analyst" if caller.has("analyst") else "customer"
+    # A verdict is a label the bank now knows, from the moment the stream has reached;
+    # both are written in one commit, so neither survives without the other.
+    clock = db.stream_clock()
     stored = db.record_decision(
         transaction_id=decision.transaction_id,
         actor=actor,
         verdict=decision.verdict,
         note=decision.note,
+        label_known_at=clock if clock is not None else 0.0,
+        actor_subject=caller.subject,
     )
     if stored is None:
         raise HTTPException(
             status_code=404,
             detail=f"Transaction {decision.transaction_id} is not in the audit log.",
         )
-    # A verdict is a label the bank now knows, from the moment the stream has reached.
-    clock = db.stream_clock()
-    db.record_label(
-        transaction_id=decision.transaction_id,
-        label=1 if decision.verdict == "fraud" else 0,
-        source=actor,
-        known_at=clock if clock is not None else 0.0,
-    )
     return DecisionOut(**_decision_dict(stored))
 
 
 @app.get("/api/v1/live", response_model=LiveOut)
 def live_state(
+    _caller: Principal = Depends(requires("viewer")),
     _schema: tracks.TrackSchema = Depends(_live_track_only),
     active: InferenceEngine = Depends(get_engine),
 ) -> LiveOut:
@@ -638,6 +674,7 @@ def live_state(
 
 @app.get("/api/v1/drift", response_model=DriftOut)
 def drift_report(
+    _caller: Principal = Depends(requires("viewer")),
     _schema: tracks.TrackSchema = Depends(_live_track_only),
     active: InferenceEngine = Depends(get_engine),
 ) -> DriftOut:
@@ -680,7 +717,7 @@ def drift_report(
 def post_label(
     label: LabelIn,
     response: Response,
-    _role: str = Depends(_label_feed_from_credential),
+    _caller: Principal = Depends(requires("label_feed")),
     _schema: tracks.TrackSchema = Depends(_live_track_only),
 ) -> LabelOut:
     """A label as the bank learns it: an investigator's verdict, a chargeback or a clean

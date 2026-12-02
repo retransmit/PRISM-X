@@ -122,14 +122,18 @@ def test_a_label_for_an_unscored_transaction_is_refused(client):
     assert db.label_counts() == {}
 
 
-def test_the_label_feed_credential_cannot_post_verdicts_and_the_analyst_cannot_post_labels(client, rows):
+def test_the_label_feed_credential_cannot_post_verdicts_and_the_analyst_cannot_post_labels(client, rows, request):
     (txn,) = scored(client, rows)
+    request.getfixturevalue("real_auth")  # from here on, every request is checked for real
     verdict = client.post(
         "/api/v1/decisions", json={"transaction_id": txn, "verdict": "fraud"}, headers=as_role("label_feed")
     )
     label = client.post("/api/v1/labels", json=label_body(txn), headers=as_role("analyst"))
     anonymous = client.post("/api/v1/labels", json=label_body(txn))
-    assert verdict.status_code == label.status_code == anonymous.status_code == 401
+    # A known credential without the role is refused by name; no credential at all is a 401.
+    assert verdict.status_code == label.status_code == 403
+    assert "label_feed" in label.json()["detail"]
+    assert anonymous.status_code == 401
     assert db.label_counts() == {}
 
 
@@ -137,7 +141,8 @@ def test_labels_are_refused_until_the_feed_credential_is_configured(client, rows
     (txn,) = scored(client, rows)
     monkeypatch.setitem(config.load_config()["api"], "credentials", {"analyst": "a-secret", "customer": "c-secret"})
     response = client.post("/api/v1/labels", json=label_body(txn), headers={"Authorization": "Bearer a-secret"})
-    assert response.status_code == 503
+    # The analyst's credential is valid but holds no label_feed role: refused, naming it.
+    assert response.status_code == 403
     assert "label_feed" in response.json()["detail"]
 
 

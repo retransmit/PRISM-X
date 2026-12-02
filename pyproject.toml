@@ -9,15 +9,29 @@ description = "Explainable real-time credit card fraud detection"
 requires-python = ">=3.11"
 dynamic = ["dependencies"]
 
+[project.scripts]
+prism-migrate = "prism.api.migrate:main"
+prism-worker = "prism.worker:main"
+prism-serve = "prism.api.serve:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"prism.api.migrations" = ["script.py.mako"]
+
 [tool.setuptools.dynamic]
-dependencies = { file = ["requirements.txt"] }
+dependencies = { file = ["requirements-base.txt"] }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+# The durability tests start real processes and kill them for minutes; run them with
+# `-m durability` (a later -m on the command line replaces this one).
+addopts = "-m 'not durability'"
+markers = [
+    "durability: starts service and worker processes and kills them mid-stream",
+]
 filterwarnings = [
     # joblib 1.5.3 assigns to ndarray.shape while unpickling, which numpy 2.5
     # deprecated. Third-party internals, not actionable here, ~1200 per run.

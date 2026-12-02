@@ -56,3 +56,6 @@ config.local.yaml
 .idea/
 Thumbs.db
 desktop.ini
+
+# Deployment secrets written by deploy/make_secrets.py
+secrets/

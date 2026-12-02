@@ -43,10 +43,10 @@ def test_replay_posts_rows_in_time_order_with_context(india_stem, monkeypatch):
         async def __aexit__(self, *args):
             return False
 
-        async def get(self, url):
+        async def get(self, url, headers=None):
             return FakeResponse()
 
-        async def post(self, url, json):
+        async def post(self, url, json, headers=None):
             posted.append(json)
             return FakeResponse()
 
@@ -87,10 +87,10 @@ def _client(posted, health, post_response=None, explain_response=None):
         async def __aexit__(self, *args):
             return False
 
-        async def get(self, url):
+        async def get(self, url, headers=None):
             return _Health(health)
 
-        async def post(self, url, json):
+        async def post(self, url, json, headers=None):
             # The replay asks /explain for an alert's drivers; the answer itself carries none.
             if url.endswith("/explain"):
                 return explain_response or _Health({})
@@ -155,7 +155,8 @@ def test_alert_line_names_drivers_by_their_labels(india_stem, monkeypatch, capsy
     ]})
     posted: list[dict] = []
     client = _client(posted, {"status": "ready", "track": "india"}, post_response=alert, explain_response=explained)
-    asyncio.run(stream.run_india("http://x/api/v1/predict", rate=0.0, jitter=0.0, limit=1, source=None, client_factory=client))
+    asyncio.run(stream.run_india("http://x/api/v1/predict", rate=0.0, jitter=0.0, limit=1, source=None, client_factory=client,
+                                 analyst_token="a-token"))
     out = capsys.readouterr().out
     assert "transactions on this card in the last hour, entry mode 012" in out
     assert "card_tx_1h" not in out
@@ -182,10 +183,10 @@ def test_a_failing_explain_call_does_not_end_the_replay(india_stem, monkeypatch,
         async def __aexit__(self, *args):
             return False
 
-        async def get(self, url):
+        async def get(self, url, headers=None):
             return _Health({"status": "ready", "track": "india"})
 
-        async def post(self, url, json):
+        async def post(self, url, json, headers=None):
             if url.endswith("/explain"):
                 raise httpx.ReadTimeout("explain timed out")
             posted.append(json)
@@ -194,3 +195,50 @@ def test_a_failing_explain_call_does_not_end_the_replay(india_stem, monkeypatch,
     asyncio.run(stream.run_india("http://x/api/v1/predict", rate=0.0, jitter=0.0, limit=2, source=None, client_factory=FakeClient))
     assert len(posted) == 2
     assert "Sent 2, flagged 2" in capsys.readouterr().out
+
+
+def _recording_client(calls: list, flagged: bool = True):
+    class Answer:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"flagged": flagged, "transaction_id": "x", "risk_score": 0.9, "latency_ms": 1.0,
+                    "status": "ready", "track": "india", "top_features": []}
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            return Answer()
+
+        async def post(self, url, json, headers=None):
+            calls.append((url.rsplit("/", 1)[-1], (headers or {}).get("Authorization")))
+            return Answer()
+
+    return Client
+
+
+def test_the_india_replay_sends_the_scorer_token(india_stem, monkeypatch):
+    rows = india.load_india(india_stem).head(2)
+    monkeypatch.setattr(stream, "load_india_rows", lambda source=None: rows)
+
+    calls: list = []
+    asyncio.run(stream.run_india("http://x/api/v1/predict", rate=0.0, jitter=0.0, limit=2, source=None,
+                                 client_factory=_recording_client(calls), scorer_token="s-token"))
+    assert calls == [("predict", "Bearer s-token"), ("predict", "Bearer s-token")], "no analyst token: no /explain"
+
+    calls.clear()
+    asyncio.run(stream.run_india("http://x/api/v1/predict", rate=0.0, jitter=0.0, limit=1, source=None,
+                                 client_factory=_recording_client(calls), scorer_token="s-token",
+                                 analyst_token="a-token"))
+    assert calls == [("predict", "Bearer s-token"), ("explain", "Bearer a-token")]

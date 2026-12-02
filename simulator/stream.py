@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import random
 import sys
 import uuid
@@ -117,8 +118,14 @@ def load_unseen_rows():
     return frauds, normals
 
 
+def _bearer(token: str) -> dict[str, str]:
+    """The Authorization header of a role's token, or none when it is not set."""
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 async def run(
-    endpoint: str, rate: float, jitter: float, fraud_boost: float, limit: int, cards: int
+    endpoint: str, rate: float, jitter: float, fraud_boost: float, limit: int, cards: int,
+    scorer_token: str = "", analyst_token: str = "",
 ):
     frauds, normals = load_unseen_rows()
     print(
@@ -150,7 +157,7 @@ async def run(
             payload["card_id"] = rng.choice(card_ids)
 
             try:
-                response = await client.post(endpoint, json=payload)
+                response = await client.post(endpoint, json=payload, headers=_bearer(scorer_token))
                 response.raise_for_status()
             except httpx.HTTPError as exc:
                 print(f"  request failed: {_failure_text(exc)}")
@@ -166,8 +173,18 @@ async def run(
                 # The answer carries no explanation; it lands on the audit row after
                 # the answer. The terminal asks /explain for the drivers of an alert.
                 try:
-                    explained = await client.post(endpoint.replace("/predict", "/explain"), json=payload)
-                    top = (explained.json() if getattr(explained, "status_code", 200) == 200 else {}).get("top_features", [])
+                    # /explain needs the analyst role; without its token the terminal shows no drivers.
+                    explained = (
+                        await client.post(
+                            endpoint.replace("/predict", "/explain"), json=payload, headers=_bearer(analyst_token)
+                        )
+                        if analyst_token
+                        else None
+                    )
+                    top = (
+                        explained.json() if explained is not None and getattr(explained, "status_code", 200) == 200
+                        else {}
+                    ).get("top_features", [])
                 except httpx.HTTPError as exc:
                     # One line of drivers lost, not the replay.
                     print(f"  drivers unavailable: {_failure_text(exc)}")
@@ -204,6 +221,8 @@ async def run_india(
     limit: int,
     source: Path | None,
     client_factory=httpx.AsyncClient,
+    scorer_token: str = "",
+    analyst_token: str = "",
 ):
     rows = load_india_rows(source)
     rng = random.Random(config.seed())
@@ -219,7 +238,7 @@ async def run_india(
                 break
             payload = india_payload(row)
             try:
-                response = await client.post(endpoint, json=payload)
+                response = await client.post(endpoint, json=payload, headers=_bearer(scorer_token))
                 response.raise_for_status()
             except httpx.HTTPError as exc:
                 print(f"  request failed: {_failure_text(exc)}")
@@ -233,8 +252,18 @@ async def run_india(
                 # The answer carries no explanation; it lands on the audit row after
                 # the answer. The terminal asks /explain for the drivers of an alert.
                 try:
-                    explained = await client.post(endpoint.replace("/predict", "/explain"), json=payload)
-                    top = (explained.json() if getattr(explained, "status_code", 200) == 200 else {}).get("top_features", [])
+                    # /explain needs the analyst role; without its token the terminal shows no drivers.
+                    explained = (
+                        await client.post(
+                            endpoint.replace("/predict", "/explain"), json=payload, headers=_bearer(analyst_token)
+                        )
+                        if analyst_token
+                        else None
+                    )
+                    top = (
+                        explained.json() if explained is not None and getattr(explained, "status_code", 200) == 200
+                        else {}
+                    ).get("top_features", [])
                 except httpx.HTTPError as exc:
                     # One line of drivers lost, not the replay.
                     print(f"  drivers unavailable: {_failure_text(exc)}")
@@ -285,12 +314,19 @@ def main() -> None:
     args = parser.parse_args()
     schema = tracks.activate_from_args(args)
 
+    # Scoring needs the scorer role; the drivers in the terminal need the analyst role.
+    scorer = os.environ.get("PRISM_SCORER_TOKEN", "")
+    analyst = os.environ.get("PRISM_ANALYST_TOKEN", "")
+    if not scorer:
+        print("PRISM_SCORER_TOKEN is not set; a service that checks credentials will refuse every payment.")
     try:
         if schema.name == "india":
-            asyncio.run(run_india(args.endpoint, args.rate, args.jitter, args.limit, args.source))
+            asyncio.run(run_india(args.endpoint, args.rate, args.jitter, args.limit, args.source,
+                                  scorer_token=scorer, analyst_token=analyst))
         else:
             asyncio.run(
-                run(args.endpoint, args.rate, args.jitter, args.fraud_boost, args.limit, args.cards)
+                run(args.endpoint, args.rate, args.jitter, args.fraud_boost, args.limit, args.cards,
+                    scorer_token=scorer, analyst_token=analyst)
             )
     except KeyboardInterrupt:
         print("\nStopped.")

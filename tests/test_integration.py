@@ -26,6 +26,7 @@ pytest.importorskip("xgboost")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from tests.conftest import drain_all  # noqa: E402
 from prism import config  # noqa: E402
 from prism.api import db  # noqa: E402
 from prism.api.inference import FEATURE_ORDER, InferenceEngine  # noqa: E402
@@ -105,6 +106,7 @@ def test_a_stream_of_transactions_is_scored_explained_and_persisted(
                 response = client.post("/api/v1/predict", json=body)
                 assert response.status_code == 200, response.text
 
+            drain_all()
             rows = client.get("/api/v1/transactions?limit=100").json()
             metrics = client.get("/api/v1/metrics").json()
     finally:

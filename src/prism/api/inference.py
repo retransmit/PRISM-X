@@ -13,7 +13,10 @@ column order the models were trained on.
 
 from __future__ import annotations
 
+import hashlib
+
 import json
+import logging
 import time
 from collections import deque
 from collections.abc import Sequence
@@ -23,6 +26,8 @@ import numpy as np
 import pandas as pd
 
 from prism import config, tracks
+
+log = logging.getLogger("prism.inference")
 from prism.data.preprocess import load_encoder, load_scaler, transform_features
 from prism.explain import artifacts
 from prism.explain.cases import CaseIndex
@@ -57,13 +62,27 @@ class InferenceEngine:
         self.reference: ReferenceStats | None = None
         self.cases: CaseIndex | None = None
         self.warmed_up = False
+        # The bundle the service loaded this engine as ("offline" or a live bundle id),
+        # set by the service; and a digest of the files that define the models, set at load.
+        self.bundle_id: str | None = None
+        self.fingerprint: str = ""
         # "auto" is resolved at load from the manifest's champion.
         self.primary = config.get("api.primary_model", "auto")
         self._latencies: deque[float] = deque(
             maxlen=int(config.get("api.stats_window", 1000))
         )
 
+    def _fingerprint(self) -> str:
+        """A digest of the manifest (every retrain rewrites it), or of thresholds.json
+        for a directory that predates manifests."""
+        for name in (manifest.FILENAME, "thresholds.json"):
+            path = Path(self.model_dir) / name
+            if path.exists():
+                return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        return ""
+
     def load(self) -> "InferenceEngine":
+        self.fingerprint = self._fingerprint()
         self.models = load_all(self.model_dir)
         if not self.models:
             raise RuntimeError(
@@ -130,7 +149,7 @@ class InferenceEngine:
                         f"{self.model_dir / manifest.FILENAME} records no champion and api.primary_model is auto; "
                         "retrain with --model all or name a model in api.primary_model."
                     )
-                print(f"[inference] primary model: {champion!r}, the champion {manifest.FILENAME} records")
+                log.info(f"primary model: {champion!r}, the champion {manifest.FILENAME} records")
                 self.primary = champion
             if self.primary not in record["models"]:
                 raise RuntimeError(
@@ -146,8 +165,8 @@ class InferenceEngine:
                     f"No {manifest.FILENAME} in {self.model_dir} records a champion and api.primary_model is auto; "
                     f"run `python -m prism.training.train --track {self.schema.name} --model all` or name a model."
                 )
-            print(
-                f"[inference] no {manifest.FILENAME} in {self.model_dir}: preprocessing consistency "
+            log.warning(
+                f"no {manifest.FILENAME} in {self.model_dir}: preprocessing consistency "
                 "unverified; run `python -m prism.training.train --model all` to record one"
             )
             threshold_file = self.model_dir / "thresholds.json"
@@ -166,7 +185,7 @@ class InferenceEngine:
         # and say so. With one, the checks above have already refused.
         if self.primary not in self.models:
             fallback = next(iter(self.models))
-            print(f"[inference] primary model {self.primary!r} absent; serving {fallback!r} as primary")
+            log.warning(f"primary model {self.primary!r} absent; serving {fallback!r} as primary")
             self.primary = fallback
 
         primary_model = self.models[self.primary]
@@ -177,7 +196,7 @@ class InferenceEngine:
         except (NotImplementedError, ValueError) as exc:
             # A missing explainer degrades the response; it should not stop the
             # service from scoring transactions.
-            print(f"[inference] SHAP unavailable for {self.primary}: {exc}")
+            log.warning(f"SHAP unavailable for {self.primary}: {exc}")
             self.explainer = None
 
         # Reference material for the plain-English explanation. A model
@@ -186,8 +205,8 @@ class InferenceEngine:
         # to start.
         loaded = artifacts.load(self.model_dir)
         if loaded is None:
-            print(
-                "[inference] explanation reference absent: run "
+            log.warning(
+                "explanation reference absent: run "
                 f"`python -m prism.explain.artifacts --track {self.schema.name}`"
             )
         else:
@@ -220,6 +239,12 @@ class InferenceEngine:
         """
         result = self.score(self._synthetic_row(), history=[])
         self.explain(result["frame"], raw=result["features"])
+        # The request contract (Indian track) takes seconds to load the first time; loaded
+        # here, before the service reports ready, not on its first payment.
+        if self.schema.contract_feed is not None:
+            from prism import contract
+
+            contract.load()
         self._latencies.clear()
         self.warmed_up = True
 
@@ -250,6 +275,11 @@ class InferenceEngine:
                 float(features[ratios.BALANCE_COLUMN]),
             ))
         return {**features, **derived}
+
+    def frame_for(self, features: dict[str, float | str]) -> pd.DataFrame:
+        """The model frame of features that already carry their derived columns, as a
+        row's stored request does; the worker rebuilds what the champion scored."""
+        return self._to_frame(features)
 
     def _to_frame(self, features: dict[str, float | str]) -> pd.DataFrame:
         # Delegates to the training-time preprocessing helper so serving and

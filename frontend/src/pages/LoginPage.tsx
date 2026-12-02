@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from 'react'
+import type { AuthConfig } from '../api/types'
 import { DEMO_USERS, setStoredUser, startDemoSession, type AuthUser, type DemoRole } from '../lib/auth'
+import { startSignIn as startBankSignIn } from '../lib/oidc'
 import '../styles/login.css'
 
 interface Props {
@@ -7,9 +9,12 @@ interface Props {
    *  credentials, the reason in its own words. */
   onLogin: (user: AuthUser, notice: string | null) => void
   onGuestAccess: () => void
+  /** The service's sign-in settings; with mode oidc the page offers only the bank's sign-in. */
+  authConfig?: AuthConfig | null
+  startSignIn?: (config: AuthConfig) => Promise<void>
 }
 
-export function LoginPage({ onLogin, onGuestAccess }: Props) {
+export function LoginPage({ onLogin, onGuestAccess, authConfig = null, startSignIn = startBankSignIn }: Props) {
   const [selectedRole, setSelectedRole] = useState<DemoRole>('analyst')
   const [email, setEmail] = useState(DEMO_USERS.analyst.email)
   const [password, setPassword] = useState('')
@@ -36,6 +41,35 @@ export function LoginPage({ onLogin, onGuestAccess }: Props) {
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault()
     void signIn(selectedRole)
+  }
+
+  if (authConfig?.mode === 'oidc') {
+    // The bank's own sign-in: no personas, no guest, no password typed here.
+    return (
+      <div className="login-shell">
+        <div className="login-bg-glow" />
+        <div className="login-matrix-grid" />
+        <div className="login-card">
+          <div className="login-brand">
+            <div className="login-brand-glyph">
+              <span />
+            </div>
+            <span className="login-brand-name">PRISM</span>
+          </div>
+          <div className="login-header">
+            <h2>Sign In</h2>
+            <p>You sign in at your bank's identity provider; Prism never sees your password.</p>
+          </div>
+          <button type="button" className="login-submit-btn" onClick={() => void startSignIn(authConfig)}>
+            <span>Sign in with your bank's account</span>
+            <span>&rarr;</span>
+          </button>
+          <div className="login-footer">
+            <span>Prism: explainable real-time card fraud detection</span>
+          </div>
+        </div>
+      </div>
+    )
   }
 
   return (

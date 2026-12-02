@@ -1,0 +1,21 @@
+# ${PRISM_API_UPSTREAM} and ${PRISM_DNS_RESOLVER} are filled in when the container starts.
+server {
+    listen 8080;
+    root /usr/share/nginx/html;
+    # Resolve the service's name per request (re-checked every 10 s), so a recreated or
+    # rescheduled service container with a new address is found without restarting nginx.
+    resolver ${PRISM_DNS_RESOLVER} valid=10s ipv6=off;
+
+    location /api/ {
+        set $prism_api ${PRISM_API_UPSTREAM};
+        proxy_pass $prism_api;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # The dashboard routes by hash; the sign-in returns to / with ?code=&state=.
+    location / {
+        try_files $uri /index.html;
+    }
+}

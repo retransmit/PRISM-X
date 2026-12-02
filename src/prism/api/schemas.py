@@ -115,10 +115,10 @@ DecisionVerdict = Literal["fraud", "legitimate"]
 
 
 class DemoSessionIn(BaseModel):
-    """The demo persona the dashboard signs in as: an analyst, a cardholder, or an admin
-    who acts as both."""
+    """The demo persona the dashboard signs in as: an analyst, a cardholder, an admin who
+    acts as both, or a guest who only reads."""
 
-    role: Literal["analyst", "customer", "admin"]
+    role: Literal["analyst", "customer", "admin", "guest"]
 
 
 class DecisionIn(BaseModel):
@@ -133,6 +133,8 @@ class DecisionIn(BaseModel):
 class DecisionOut(BaseModel):
     transaction_id: str
     actor: DecisionActor
+    # Who gave the verdict: the subject of the credential it arrived with.
+    actor_subject: str | None = None
     verdict: DecisionVerdict
     note: str | None
     decided_at: str
@@ -300,6 +302,17 @@ class CardSummary(BaseModel):
     held: int
 
 
+class CompletionOut(BaseModel):
+    """The work after the answer, as a backlog: rows still pending, rows that failed,
+    how long the oldest pending row has waited, and the p99 answer-to-finished time."""
+
+    pending: int
+    done: int
+    failed: int
+    oldest_pending_seconds: float | None
+    answer_to_done_p99_seconds: float | None
+
+
 class StatsOut(BaseModel):
     """Counters for the boards, computed from the audit log (spec 4.5)."""
 
@@ -315,3 +328,4 @@ class StatsOut(BaseModel):
     first_received_at: str | None
     last_received_at: str | None
     cards: list[CardSummary]
+    completion: CompletionOut
