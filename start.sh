@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+# One-click start on Linux (and any POSIX shell): ./start.sh. See start.py.
+cd "$(dirname "$0")" || exit 1
+if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+exec "$PY" start.py "$@"

@@ -95,6 +95,27 @@ Copy `config.local.yaml.example` to `config.local.yaml` for a deployment: the
 track it serves, its audit log and the verdict credentials. `PRISM_TRACK` and
 `PRISM_DATABASE_URL` in the environment override the same two settings.
 
+## One-click start
+
+To see it working, start the service, the dashboard and the replay together with one double-click:
+`start.bat` on Windows, `start.command` on macOS, or `./start.sh` on Linux. Each runs `start.py`,
+which needs only Python 3.14 and Node.js on the machine:
+
+- creates `.venv` and installs the requirements, and the dashboard's packages, on the first run;
+- starts the Indian track if its models and demo export are present, otherwise the ULB track
+  (`--track india|ulb` picks one); a machine with neither is told the training command;
+- writes a local demo configuration under `.prism-demo/` (gitignored): a random token per role,
+  kept between runs, the demo login on, and an audit log of its own, so `config.local.yaml` is
+  left alone;
+- starts the service, waits until it is ready, starts the dashboard and the replay, and opens the
+  sign-in page, where a demo persona signs in;
+- stops everything on Ctrl+C or when its window is closed. Logs are in `.prism-demo/logs/`.
+
+Everything listens on 127.0.0.1 only, because the demo login hands tokens to anyone who can reach
+the service. `--rate` sets the seconds between replayed payments, `--no-replay` and `--no-browser`
+leave those parts out. It is for a demonstration on one machine; a deployment uses the containers
+below.
+
 ## Running
 
 The pipeline, per track (`--track ulb` or `--track india`; without the flag

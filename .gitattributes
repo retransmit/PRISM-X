@@ -4,3 +4,7 @@ Dockerfile text eol=lf
 compose.yaml text eol=lf
 *.template text eol=lf
 *.sh text eol=lf
+
+# The one-click launchers: batch files need CRLF, the macOS launcher LF.
+*.bat text eol=crlf
+*.command text eol=lf
