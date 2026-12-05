@@ -61,6 +61,21 @@ def test_the_overlay_turns_the_demo_on_with_its_own_log_and_every_token(tmp_path
     assert overlay["api"]["database_url"].endswith("/audit_india.db")
 
 
+def test_each_run_starts_with_an_empty_audit_log_and_keeps_the_last_one(tmp_path):
+    """The replay resends the export's ids from the start; a kept log would answer them from the log
+    and the feed would not move."""
+    (tmp_path / "audit_india.db").write_text("run 1", encoding="utf-8")
+    (tmp_path / "audit_india.db-wal").write_text("wal 1", encoding="utf-8")
+    start.fresh_audit_log(tmp_path, "india")
+    assert not (tmp_path / "audit_india.db").exists() and not (tmp_path / "audit_india.db-wal").exists()
+    assert (tmp_path / "audit_india.prev.db").read_text(encoding="utf-8") == "run 1"
+    (tmp_path / "audit_india.db").write_text("run 2", encoding="utf-8")
+    start.fresh_audit_log(tmp_path, "india")
+    assert (tmp_path / "audit_india.prev.db").read_text(encoding="utf-8") == "run 2"
+    assert not (tmp_path / "audit_india.prev.db-wal").exists()
+    start.fresh_audit_log(tmp_path, "ulb")  # nothing there: no error
+
+
 def test_the_environment_interpreter_is_where_each_platform_puts_it(tmp_path, monkeypatch):
     monkeypatch.setattr(start, "WINDOWS", True)
     assert start.venv_python(tmp_path) == tmp_path / ".venv" / "Scripts" / "python.exe"

@@ -136,6 +136,21 @@ def demo_tokens(state: Path) -> dict[str, str]:
     return tokens
 
 
+def fresh_audit_log(state: Path, track: str) -> None:
+    """Start each run with an empty demo audit log, keeping the last run's as audit_<track>.prev.db.
+
+    The replay sends the demo export's own transaction ids from the first row every time, and the
+    service answers a repeated id from the log without writing a new row, so a log kept from an
+    earlier run would leave the feed standing still until the replay passed the ids it already holds.
+    """
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        current = state / f"audit_{track}.db{suffix}"
+        previous = state / f"audit_{track}.prev.db{suffix}"
+        previous.unlink(missing_ok=True)
+        if current.exists():
+            current.replace(previous)
+
+
 def write_overlay(state: Path, track: str, tokens: dict[str, str]) -> Path:
     """The local configuration the started processes read instead of config.local.yaml."""
     state.mkdir(parents=True, exist_ok=True)
@@ -253,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         npm = ensure_node(ROOT)
         track = choose_track(ROOT, args.track)
         tokens = demo_tokens(state)
+        fresh_audit_log(state, track)
         overlay = write_overlay(state, track, tokens)
         env = {**os.environ, "PRISM_LOCAL_CONFIG": str(overlay), "PRISM_TRACK": track, "PYTHONUNBUFFERED": "1"}
 
